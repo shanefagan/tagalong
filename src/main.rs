@@ -1,6 +1,7 @@
 //! tagalong follows GitHub repositories you choose, checks who made their packages, and hands them to
 //! your distribution's package manager.
 
+mod brings;
 mod follow;
 mod github;
 mod package;
@@ -34,6 +35,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Say what a repository's packages would bring to this system, without following or installing it
+    Look {
+        /// owner/name, or the address on GitHub
+        repo: String,
+        /// Only this package, where a release has several (can be repeated)
+        #[arg(long = "package", value_name = "NAME")]
+        packages: Vec<String>,
+    },
     /// Follow a repository, and install its package if it isn't there
     Add {
         /// owner/name, or the address on GitHub
@@ -86,8 +95,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn ask(question: &str) -> Result<bool> {
-    ensure!(std::io::stdin().is_terminal(), "{question} There is nobody to ask here; give the key with --key");
+fn ask(question: &str, otherwise: &str) -> Result<bool> {
+    ensure!(std::io::stdin().is_terminal(), "{question} There is nobody to ask here; {otherwise}");
     print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -100,6 +109,56 @@ fn spaced(fingerprint: &str) -> String {
     let parts: Vec<&str> =
         (0..fingerprint.len()).step_by(4).map(|i| &fingerprint[i..(i + 4).min(fingerprint.len())]).collect();
     parts.join(" ")
+}
+
+/// Prints what a package brings, or what is new in an update. Returns whether that includes something new
+/// that runs as root.
+fn show(desk: &Desk, p: &Checked) -> bool {
+    let look = match desk.look(p) {
+        Ok(look) => look,
+        Err(e) => {
+            println!("  ⚠ What {} brings can't be read: {e:#}", p.meta.name);
+            return true;
+        }
+    };
+    let indent = "    ";
+    if let Some(new) = &look.new {
+        for f in new {
+            println!("{indent}{} new: {}", if f.root { "⚠" } else { "·" }, plain_line(&f.words));
+        }
+        if look.script_changed {
+            println!("{indent}· the script that runs as root changed (tagalong look shows it)");
+        }
+        return new.iter().any(|f| f.root);
+    }
+    show_all(&look.all);
+    false
+}
+
+/// Text from a package goes to the terminal, which must not take it for commands.
+fn plain_line(text: &str) -> String {
+    let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control() && !turns(*c)).collect()
+}
+
+fn show_all(all: &brings::Brings) {
+    let indent = "    ";
+    for f in &all.findings {
+        println!("{indent}{} {}", if f.root { "⚠" } else { "·" }, plain_line(&f.words));
+    }
+    if !all.findings.iter().any(|f| f.root) {
+        println!("{indent}· nothing in it runs as root by itself");
+    }
+    for (what, names) in [("app", &all.apps), ("command", &all.commands)] {
+        let (some, more) =
+            (names.iter().take(6).map(|n| plain_line(n)).collect::<Vec<_>>().join(", "), names.len().saturating_sub(6));
+        match names.len() {
+            0 => {}
+            1 => println!("{indent}· {what}: {some}"),
+            _ if more > 0 => println!("{indent}· {what}s: {some} and {more} more"),
+            _ => println!("{indent}· {what}s: {some}"),
+        }
+    }
 }
 
 fn install(packages: &[Checked], downloads: &std::path::Path) -> Result<bool> {
@@ -130,6 +189,25 @@ fn run(command: Command) -> Result<u8> {
     };
     match command {
         Command::InstallChecked { .. } => unreachable!("handled above"),
+        Command::Look { repo, packages } => {
+            let offer = desk.offer(&repo_name(&repo)?, None, None, &packages)?;
+            println!("{} {}", offer.repo.full_name, offer.tag);
+            for p in &offer.packages {
+                println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
+                let brings = brings::Brings::of(&desk.system.contents(&p.path)?);
+                show_all(&brings);
+                if !brings.script.is_empty() {
+                    println!("    The script:");
+                    for line in brings.script.lines() {
+                        println!("    │ {}", plain_line(line));
+                    }
+                }
+            }
+            if !offer.unsigned.is_empty() {
+                println!("  ⚠ Not signed: {}", offer.unsigned);
+            }
+            Ok(0)
+        }
         Command::Add { repo, key, signer, packages, allow_unsigned, no_install } => {
             let name = repo_name(&repo)?;
             let key = key.as_deref().map(tidy_fingerprint).transpose()?;
@@ -137,6 +215,7 @@ fn run(command: Command) -> Result<u8> {
             println!("{} {}", offer.repo.full_name, offer.tag);
             for p in &offer.packages {
                 println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
+                show(&desk, p);
             }
             let before = store.get(&offer.repo.full_name).and_then(|f| f.key.clone());
             match &offer.signer {
@@ -150,7 +229,7 @@ fn run(command: Command) -> Result<u8> {
                         println!(
                             "  GitHub says this key is the maintainer's. Compare it with their website if you can."
                         );
-                        if !ask("Trust this key for this repository from now on?")? {
+                        if !ask("Trust this key for this repository from now on?", "give the key with --key")? {
                             return Ok(1);
                         }
                     }
@@ -234,15 +313,20 @@ fn run(command: Command) -> Result<u8> {
                         return Ok(Vec::new());
                     }
                     let keys = f.key.as_deref().map(|k| store.key(k)).transpose()?.unwrap_or_default();
-                    desk.update(f, &keys)
+                    let new = desk.update(f, &keys)?;
+                    let mut more = false;
+                    for p in &new {
+                        println!("{} {}: {}", p.meta.name, p.meta.version, p.level.words());
+                        more |= show(&desk, p);
+                    }
+                    if more && !dry_run {
+                        let question = format!("{} wants more than before. Install it anyway?", f.repo);
+                        ensure!(ask(&question, "run tagalong update yourself")?, "you didn't want what's new in it");
+                    }
+                    Ok(new)
                 };
                 match one() {
-                    Ok(new) => {
-                        for p in &new {
-                            println!("{} {}: {}", p.meta.name, p.meta.version, p.level.words());
-                        }
-                        all.extend(new);
-                    }
+                    Ok(new) => all.extend(new),
                     Err(e) => {
                         eprintln!("tagalong: {} is left as it is: {e:#}", f.repo);
                         failed = true;

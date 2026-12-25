@@ -7,6 +7,10 @@ zypper. For projects that publish packages in their releases, but aren't in any 
 $ tagalong add shanefagan/chimp
 shanefagan/chimp v0.10.2
   chimp 0.10.2-1: released under a tag signed with this key
+    · the service chimp runs in your session
+    · nothing in it runs as root by itself
+    · apps: Chimp Loop, Chimp
+    · commands: chimp, chimp-loop, chimpd
   key 351B B1F4 2821 DB17 E815 0A8F 4E29 164D 00A8 5202
       Shane Fagan <shane@performativenonsense.com>
   GitHub says this key is the maintainer's. Compare it with their website if you can.
@@ -18,6 +22,7 @@ Trust this key for this repository from now on? [y/N]
 | `tagalong add owner/name` | follow a repository, and install its package if it isn't there |
 | `tagalong check` | say what has a newer release (exit status 10 if anything has) |
 | `tagalong update` | check and install newer releases (`--dry-run`: only check) |
+| `tagalong look owner/name` | say what its packages would bring, without following or installing anything |
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
 
@@ -45,8 +50,28 @@ one you followed. Root copies each file and compares it again before the package
 
 A project without signed tags is refused, unless you add it with `--allow-unsigned`.
 
-**What it can't tell you** is whether the maintainer is honest, or whether their program is safe. A package can do
-anything on your system when it is installed.
+## What a package brings
+
+A package can do anything on your system when it is installed, so you see first what it brings that runs as root, or
+acts without being started: services and which of root's rights they have, install scripts, setuid programs, polkit and
+sudo rules, udev rules, kernel modules, other package sources, and what starts with your session.
+
+```
+$ tagalong look shanefagan/bpfrag
+shanefagan/bpfrag v0.19.4
+  bpfrag 0.19.4-1: released under a tag signed with this key
+    ⚠ the service bpfrag runs as root, with these of its rights: run code in the kernel, read every file, …
+    ⚠ a script runs as root when it's installed, updated or removed (41 lines)
+    · command: bpfrag
+    The script:
+    │ …
+```
+
+For an update you see only what the installed version doesn't have. If something in it runs as root, or a service gets
+more rights or gives up limits, you are asked before anything is installed.
+
+**What it can't tell you** is whether the maintainer is honest, or whether their program is safe. It reads what a package
+says about itself, not what its programs do when they run.
 
 ## For maintainers
 
