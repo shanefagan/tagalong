@@ -62,6 +62,8 @@ pub enum TagRef {
 /// Where releases come from. The tests have one made of files.
 pub trait Forge {
     fn repo(&self, repo: &str) -> Result<Repo>;
+    /// The name of the newest release, from GitHub's website: unlike the rest, that isn't counted.
+    fn latest_tag(&self, repo: &str) -> Result<Option<String>>;
     fn latest(&self, repo: &str) -> Result<Option<Release>>;
     fn tag(&self, repo: &str, name: &str) -> Result<TagRef>;
     /// The signed statements about a file, as Sigstore bundles.
@@ -112,20 +114,64 @@ impl GitHub {
             }
             let answer = ask.send().await.context("GitHub can't be reached")?;
             let status = answer.status().as_u16();
-            let left = answer.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok());
+            let number = |key: &str| answer.headers().get(key)?.to_str().ok()?.parse::<u64>().ok();
+            let (left, again) = (number("x-ratelimit-remaining"), number("x-ratelimit-reset"));
             match status {
                 200 => Ok(Answer::Found(answer.json().await.with_context(|| format!("GitHub's answer about {path}"))?)),
                 404 => Ok(Answer::Missing),
-                403 | 429 if left == Some("0") => {
-                    bail!("GitHub allows 60 questions an hour without a token, and they are used up. Try again later, or set GITHUB_TOKEN")
-                }
+                403 | 429 if left == Some(0) => bail!(used_up(again)),
                 _ => bail!("GitHub answered {status} to {path}"),
             }
         })
     }
 }
 
+/// GitHub counts what comes from one internet connection, for public repositories too.
+fn used_up(again: Option<u64>) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let wait = match again.map(|t| t.saturating_sub(now).div_ceil(60)) {
+        None => "later".to_string(),
+        Some(0 | 1) => "in a minute".to_string(),
+        Some(n) => format!("in {n} minutes"),
+    };
+    format!(
+        "GitHub answers a limited number of questions an hour from one connection, and they are used up. Try again {wait}"
+    )
+}
+
+/// The tag at the end of `https://github.com/owner/name/releases/tag/v1.2`.
+pub fn tag_in(address: &str) -> Option<String> {
+    let (_, tag) = address.split_once("/releases/tag/")?;
+    let (mut out, mut rest) = (Vec::new(), tag.as_bytes());
+    while let [first, more @ ..] = rest {
+        let code = more.get(..2).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (first, code) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                rest = &more[2..];
+            }
+            _ => {
+                out.push(*first);
+                rest = more;
+            }
+        }
+    }
+    String::from_utf8(out).ok().filter(|t| !t.is_empty())
+}
+
 impl Forge for GitHub {
+    fn latest_tag(&self, repo: &str) -> Result<Option<String>> {
+        self.block_on(async {
+            let page = format!("https://github.com/{repo}/releases/latest");
+            let answer = self.client.head(page).send().await.context("GitHub can't be reached")?;
+            match answer.status().as_u16() {
+                200 => Ok(tag_in(answer.url().as_str())),
+                404 => bail!("there is no public repository {repo} on GitHub"),
+                other => bail!("GitHub answered {other}"),
+            }
+        })
+    }
+
     fn repo(&self, repo: &str) -> Result<Repo> {
         match self.api(&format!("repos/{repo}"))? {
             Answer::Found(r) => Ok(r),

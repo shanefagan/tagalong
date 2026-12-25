@@ -225,10 +225,9 @@ impl Desk<'_> {
         Ok(Offer { repo, tag: release.tag_name, signer, unsigned, packages })
     }
 
-    /// The newest release, if it is newer than what is installed, and the version that is. Nothing in it is
-    /// checked yet. Asks GitHub once: it allows few questions.
-    pub fn newer(&self, f: &Followed) -> Result<Option<(Release, String)>> {
-        let Some(release) = self.forge.latest(&f.repo)? else { return Ok(None) };
+    /// The version of the newest release and the one you have, if it is newer. Nothing is checked yet.
+    pub fn newer(&self, f: &Followed) -> Result<Option<(String, String)>> {
+        let Some(tag) = self.forge.latest_tag(&f.repo)? else { return Ok(None) };
         let mut have: Option<String> = None;
         for p in &f.packages {
             let Some(v) = self.system.installed(p)? else { continue };
@@ -237,22 +236,23 @@ impl Desk<'_> {
                 have = Some(v);
             }
         }
-        let version = tag_version(&release.tag_name).to_string();
+        let version = tag_version(&tag);
         let newer = match &have {
             None => false, // removed by hand: it isn't brought back
-            Some(have) => self.system.newer(&version, upstream(have))?,
+            Some(have) => self.system.newer(version, upstream(have))?,
         };
-        Ok(newer.then_some((release, have.unwrap_or_default())))
+        Ok(newer.then(|| (version.to_string(), have.unwrap_or_default())))
     }
 
     /// Checks a newer release as strictly as the first one.
-    pub fn update(&self, f: &Followed, release: &Release, keys: &str) -> Result<Vec<Checked>> {
+    pub fn update(&self, f: &Followed, keys: &str) -> Result<Vec<Checked>> {
         let repo = &self.forge.repo(&f.repo)?;
         ensure!(
             repo.id == f.id,
             "{} is another repository now than the one you followed. If that's right, remove it and add it again",
             f.repo
         );
+        let release = &self.forge.latest(&repo.full_name)?.with_context(|| format!("{} has no release", f.repo))?;
         let signed = match &f.key {
             None => TagCheck::Unsigned(String::new()),
             Some(key) => {

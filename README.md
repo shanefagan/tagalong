@@ -66,7 +66,8 @@ tagalong add you/project --key 0123456789ABCDEF0123456789ABCDEF01234567
 
 - Tags signed with SSH or X.509 aren't supported, only OpenPGP.
 - Image-based systems (Silverblue, Bazzite) aren't supported.
-- GitHub allows 60 questions an hour without a token. A check asks one for each repository. With `GITHUB_TOKEN` set
-  it is 5000.
+- No account or token is needed. GitHub does limit how much one internet connection may ask its API in an hour (60
+  questions, for public repositories too). `check` doesn't use it; adding or updating a repository takes about six.
+  If you need more, set `GITHUB_TOKEN`.
 
 MIT licence.

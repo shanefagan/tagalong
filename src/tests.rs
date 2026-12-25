@@ -71,6 +71,10 @@ impl Forge for Fake {
         self.asked.borrow_mut().push("repo");
         Ok(self.repo.clone())
     }
+    fn latest_tag(&self, _: &str) -> Result<Option<String>> {
+        self.asked.borrow_mut().push("website");
+        Ok(Some(self.release.tag_name.clone()))
+    }
     fn latest(&self, _: &str) -> Result<Option<Release>> {
         self.asked.borrow_mut().push("latest");
         Ok(Some(self.release.clone()))
@@ -149,7 +153,7 @@ fn followed(forge: &Fake, proof: Level) -> Followed {
 
 fn update(forge: &Fake, f: &Followed, have: &'static str) -> Result<Vec<Checked>> {
     let name: &'static str = f.packages[0].clone().leak();
-    with(forge, &Arch(HashMap::from([(name, have)])), |d| d.update(f, &forge.release, KEYS))
+    with(forge, &Arch(HashMap::from([(name, have)])), |d| d.update(f, KEYS))
 }
 
 fn why<T>(r: Result<T>) -> String {
@@ -316,13 +320,13 @@ fn asset(name: &str) -> Asset {
 }
 
 #[test]
-fn the_check_asks_github_once_and_skips_what_was_removed() {
+fn the_check_uses_none_of_githubs_questions_and_skips_what_was_removed() {
     let forge = fake(CHIMP);
     let f = followed(&forge, Level::Release);
     let system = Arch(HashMap::from([("chimp", "0.10.0-1")]));
-    let (_, have) = with(&forge, &system, |d| d.newer(&f)).unwrap().unwrap();
-    assert_eq!(have, "0.10.0-1");
-    assert_eq!(*forge.asked.borrow(), ["latest"]);
+    let found = with(&forge, &system, |d| d.newer(&f)).unwrap().unwrap();
+    assert_eq!(found, ("0.10.2".into(), "0.10.0-1".into()));
+    assert_eq!(*forge.asked.borrow(), ["website"]); // which GitHub doesn't count
     assert!(with(&forge, &Arch::default(), |d| d.newer(&f)).unwrap().is_none());
 }
 
@@ -411,6 +415,15 @@ fn small_words() {
     }
     assert_eq!(tidy_fingerprint("351B B1F4 2821 DB17 E815  0A8F 4E29 164D 00A8 5202").unwrap(), KEY);
     assert!(tidy_fingerprint("00A85202").is_err());
+}
+
+#[test]
+fn the_tag_in_an_address() {
+    let at = |t: &str| crate::github::tag_in(&format!("https://github.com/a/b/releases{t}"));
+    assert_eq!(at("/tag/v0.10.2").as_deref(), Some("v0.10.2"));
+    assert_eq!(at("/tag/x%2F1.0%2B2").as_deref(), Some("x/1.0+2"));
+    assert_eq!(at("/tag/50%").as_deref(), Some("50%"));
+    assert_eq!((at(""), at("/tag/")), (None, None)); // no release
 }
 
 #[test]
