@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 
 use crate::follow::{Checked, Desk, repo_name};
 use crate::github::GitHub;
-use crate::package::{Family, System, tag_version, upstream};
+use crate::package::{Family, System, upstream};
 use crate::proof::{Level, Trust, tidy_fingerprint};
 use crate::store::{Followed, Store, cache_dir};
 
@@ -186,8 +186,7 @@ fn run(command: Command) -> Result<u8> {
             for f in &store.repos {
                 match desk.newer(f) {
                     Ok(None) => {}
-                    Ok(Some((release, have))) => {
-                        let new = tag_version(&release.tag_name);
+                    Ok(Some((new, have))) => {
                         println!("{} {} -> {new}", f.repo, upstream(&have));
                         found.push(format!("{} {new}", f.repo.split('/').nth(1).unwrap_or(&f.repo)));
                     }
@@ -231,9 +230,11 @@ fn run(command: Command) -> Result<u8> {
                 store.repos.iter().filter(|f| names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(&f.repo)))
             {
                 let one = || -> Result<Vec<Checked>> {
-                    let Some((release, _)) = desk.newer(f)? else { return Ok(Vec::new()) };
+                    if desk.newer(f)?.is_none() {
+                        return Ok(Vec::new());
+                    }
                     let keys = f.key.as_deref().map(|k| store.key(k)).transpose()?.unwrap_or_default();
-                    desk.update(f, &release, &keys)
+                    desk.update(f, &keys)
                 };
                 match one() {
                     Ok(new) => {
