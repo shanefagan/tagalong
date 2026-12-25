@@ -9,7 +9,7 @@ repository = "https://github.com/shanefagan/tagalong"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 pgp = { version = "0.23", default-features = false }
