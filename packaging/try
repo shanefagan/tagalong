@@ -1,0 +1,70 @@
+#!/bin/bash
+# Runs in a new container, as `just try IMAGE`: installs the package from dist/ with the package manager there, and
+# then lets it look at a repository, follow it, and update an older version of a package that is installed.
+set -euo pipefail
+# shellcheck source=/dev/null
+. /etc/os-release
+machine=$(uname -m)
+repo=shanefagan/blocker package=blocker-core before=0.40.0
+key=351BB1F42821DB17E8150A8F4E29164D00A85202
+files=https://github.com/$repo/releases/download/v$before
+cd /src/dist
+
+say() { printf '\n\e[1m== %s\e[0m\n' "$*"; }
+# Someone who answers yes. Without a terminal it asks nothing, and then installs nothing that wants more than before.
+yes_to() { { yes || true; } | script -qec "$*" /dev/null | tr -d '\r'; }
+
+say "Install tagalong on $PRETTY_NAME"
+case " $ID ${ID_LIKE:-} " in
+    *" arch "*)
+        pacman -Syu --noconfirm >/dev/null
+        pacman -U --noconfirm ./tagalong-*-"$machine".pkg.tar.zst
+        old() { pacman -U --noconfirm "$files/$package-$before-1-any.pkg.tar.zst"; }
+        has() { pacman -Q "$package" | cut -d' ' -f2; }
+        ;;
+    *" debian "*)
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -yqq --no-install-recommends ca-certificates curl bsdutils "./$(ls tagalong_*_"$(dpkg --print-architecture)".deb)" >/dev/null
+        old() {
+            curl -fsSLO --output-dir /tmp "$files/${package}_$before-1_all.deb"
+            apt-get install -yqq --no-install-recommends "/tmp/${package}_$before-1_all.deb" >/dev/null
+        }
+        # shellcheck disable=SC2016
+        has() { dpkg-query -W -f '${Version}' "$package"; }
+        ;;
+    *" fedora "*)
+        dnf install -yq util-linux-script ./tagalong-*."$machine".rpm
+        old() { dnf install -yq "$files/$package-$before-1.fc45.noarch.rpm"; }
+        has() { rpm -q --qf '%{VERSION}-%{RELEASE}' "$package"; }
+        ;;
+    *" suse "*)
+        zypper -qn install --allow-unsigned-rpm ./tagalong-*."$machine".rpm
+        old() { echo "None of the packages we could try here are made for it"; }
+        ;;
+    *) echo "nobody has said how to install here" && exit 1 ;;
+esac
+tagalong --version
+
+say "Look at a repository"
+tagalong look $repo --package $package
+
+say "Follow it, with $package $before installed"
+old
+if ! declare -F has >/dev/null; then
+    tagalong add $repo --package $package --key $key --no-install
+    exit 0
+fi
+echo "$package $(has)"
+tagalong add $repo --package $package --key $key --no-install
+code=0
+tagalong check || code=$?
+[[ $code == 10 ]]
+
+say "Update"
+yes_to tagalong update
+echo "$package $(has)"
+[[ $(has) != $before-* ]]
+tagalong check
+tagalong list
+say "All of it works on $PRETTY_NAME"

@@ -184,6 +184,11 @@ fn install(packages: &[Checked], downloads: &std::path::Path) -> Result<bool> {
     let done = package::hand_over(&files)?;
     if done {
         follow::clean(downloads);
+        let here = std::env::current_exe().unwrap_or_default();
+        if packages.iter().any(|p| p.meta.name == "tagalong") && !here.starts_with("/usr/bin") {
+            println!("tagalong is in /usr/bin now. This was another one, which isn't updated: {}", here.display());
+            println!("If `just install` put it there, remove it with: cargo uninstall tagalong");
+        }
     }
     Ok(done)
 }

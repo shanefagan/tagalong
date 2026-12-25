@@ -1,0 +1,82 @@
+#!/bin/bash
+# Builds the packages for Arch, Debian and Fedora and their relatives into dist/, on Ubuntu 24.04 with
+#   just musl-tools rpm makepkg zstd
+# The program is linked statically, so that one build runs everywhere. TARGET=x86_64-unknown-linux-gnu builds
+# without musl, to try the packaging.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+machine=$(uname -m)
+target=${TARGET:-$machine-unknown-linux-musl}
+version=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+release=1
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct 2>/dev/null || date +%s)
+export SOURCE_DATE_EPOCH
+about="Follows GitHub repositories and installs their signed packages"
+url=https://github.com/shanefagan/tagalong
+maintainer="Shane Fagan <shane@performativenonsense.com>"
+
+if [[ $target == *-musl ]]; then
+    rustup target add "$target"
+    export "CC_${target//-/_}=musl-gcc"
+fi
+cargo build --release --locked --target "$target"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tree=$work/tree
+install -Dm755 "target/$target/release/tagalong" "$tree/usr/bin/tagalong"
+install -Dm644 -t "$tree/usr/lib/systemd/user" packaging/tagalong.service packaging/tagalong.timer
+install -Dm644 -t "$tree/usr/share/doc/tagalong" README.md
+install -Dm644 -t "$tree/usr/share/licenses/tagalong" LICENSE
+[[ $("$tree/usr/bin/tagalong" --version) == "tagalong $version" ]]
+rm -rf dist
+mkdir dist
+
+# Arch. makepkg doesn't run as root.
+mkdir "$work/arch"
+cp packaging/PKGBUILD "$work/arch"
+run=(env HOME="$work")
+if [[ $EUID == 0 ]]; then
+    chmod 755 "$work"
+    chown -R nobody "$work/arch"
+    run=(setpriv --reuid=nobody --clear-groups "${run[@]}")
+fi
+(
+    cd "$work/arch"
+    "${run[@]}" CARCH="$machine" PACMAN=true PKGEXT=.pkg.tar.zst PACKAGER="$maintainer" tree="$tree" version="$version" \
+        release="$release" about="$about" makepkg --nodeps --force --noconfirm
+)
+cp "$work"/arch/*.pkg.tar.zst dist/
+
+# Debian
+deb=$work/deb
+cp -R "$tree" "$deb"
+mv "$deb/usr/share/licenses/tagalong/LICENSE" "$deb/usr/share/doc/tagalong/copyright"
+rm -r "$deb/usr/share/licenses"
+mkdir "$deb/DEBIAN"
+arch=$(dpkg --print-architecture)
+cat > "$deb/DEBIAN/control" <<END
+Package: tagalong
+Version: $version-$release
+Architecture: $arch
+Maintainer: $maintainer
+Installed-Size: $(du -sk --exclude=DEBIAN "$deb" | cut -f1)
+Recommends: libnotify-bin, libsecret-tools, sudo
+Section: admin
+Priority: optional
+Homepage: $url
+Description: $about
+ You choose the repositories. It checks who made their packages before it hands
+ them to apt, says what they bring that runs as root, and looks for updates.
+END
+chmod -R u=rwX,go=rX "$deb"
+dpkg-deb -Zxz --root-owner-group --build "$deb" "dist/tagalong_$version-${release}_$arch.deb"
+
+# Fedora
+rpmbuild -bb --quiet --target "$machine" --define "_topdir $work/rpm" --define "_rpmdir $PWD/dist" \
+    --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
+    --define "_binary_payload w19.zstdio" --define "tree $tree" --define "version $version" \
+    --define "release $release" packaging/tagalong.spec
+
+ls -l dist

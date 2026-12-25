@@ -11,6 +11,18 @@ check:
 install:
     cargo install --path . --locked
 
+# The packages for Arch, Debian and Fedora, into dist/. What it needs is in packaging/build
+packages:
+    packaging/build
+
+# Install a package from dist/ in a new container (archlinux, debian:stable, fedora …), and let it update another
+try image:
+    docker run --rm -e GITHUB_TOKEN -v "$PWD:/src:ro" {{ image }} bash /src/packaging/try
+
+# Whether a tag is for the version in Cargo.toml
+check-tag tag:
+    test "{{ tag }}" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+
 # Look for new releases once a day, with a notification
 daily:
     install -Dm644 -t ~/.config/systemd/user packaging/tagalong.service packaging/tagalong.timer

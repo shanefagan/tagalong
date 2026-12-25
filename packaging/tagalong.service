@@ -4,8 +4,8 @@ Documentation=https://github.com/shanefagan/tagalong
 
 [Service]
 Type=oneshot
-# %h/.cargo/bin is where `just install` puts it
-ExecStart=/usr/bin/env PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin tagalong check --notify
+# A package puts it into /usr/bin, `just install` into %h/.cargo/bin
+ExecStart=/usr/bin/env PATH=/usr/bin:/usr/local/bin:%h/.cargo/bin tagalong check --notify
 # 10: there are updates
 SuccessExitStatus=10
 NoNewPrivileges=yes
