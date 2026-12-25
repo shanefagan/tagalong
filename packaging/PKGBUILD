@@ -1,0 +1,18 @@
+# Used by packaging/build, which has built the program and says what goes in.
+# shellcheck disable=SC2034,SC2154
+pkgname=tagalong
+pkgver=$version
+pkgrel=$release
+pkgdesc=$about
+url=https://github.com/shanefagan/tagalong
+arch=(x86_64 aarch64)
+license=(MIT)
+depends=(libarchive pacman)
+optdepends=('libnotify: say when there are updates'
+            'libsecret: keep tokens for private repositories in the keyring'
+            'sudo: install packages as a user')
+options=(!strip !debug)
+
+package() {
+    cp -r "$tree/." "$pkgdir/"
+}
