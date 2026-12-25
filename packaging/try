@@ -12,7 +12,10 @@ cd /src/dist
 
 say() { printf '\n\e[1m== %s\e[0m\n' "$*"; }
 # Someone who answers yes. Without a terminal it asks nothing, and then installs nothing that wants more than before.
-yes_to() { { yes || true; } | script -qec "$*" /dev/null | tr -d '\r'; }
+yes_to() {
+    # One answer a second: `script` keeps what nobody has read yet, and `yes` would fill the memory.
+    (trap '' PIPE && while echo y; do sleep 1; done 2>/dev/null || true) | script -qec "$*" /dev/null | tr -d '\r'
+}
 
 say "Install tagalong on $PRETTY_NAME"
 case " $ID ${ID_LIKE:-} " in
