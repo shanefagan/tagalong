@@ -1,0 +1,448 @@
+//! Real releases of shanefagan/blocker (built and signed) and shanefagan/chimp (signed), as GitHub
+//! describes them, and everything that could be wrong with one.
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+use crate::follow::{Checked, Desk, repo_name};
+use crate::github::{Asset, Forge, Release, Repo, Tag, TagRef};
+use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
+use crate::proof::{Level, TagCheck, Trust, check_tag, tidy_fingerprint};
+use crate::store::{Followed, Store};
+
+const KEY: &str = "351BB1F42821DB17E8150A8F4E29164D00A85202";
+const OTHER_KEY: &str = "4421476F12859F9CF4F54BC9BB90D89E5680C571"; // also in that account
+const KEYS: &str = include_str!("../tests/data/shanefagan.asc");
+const BLOCKER: &str = include_str!("../tests/data/blocker.json");
+const CHIMP: &str = include_str!("../tests/data/chimp.json");
+
+fn trust() -> Result<Trust> {
+    use sigstore_trust_root::TrustedRoot;
+    Ok(Trust {
+        github: TrustedRoot::from_json(include_str!("../tests/data/trust-github.json"))?,
+        public: TrustedRoot::from_json(include_str!("../tests/data/trust-sigstore.json"))?,
+    })
+}
+
+/// A repository with one release. Only `file` has its real statements.
+struct Fake {
+    repo: Repo,
+    release: Release,
+    tag: TagRef,
+    attestations: Vec<Value>,
+    keys: String,
+    /// What a download turns out to be, if not what GitHub says.
+    sent: HashMap<String, String>,
+    asked: RefCell<Vec<&'static str>>,
+}
+
+fn fake(json: &str) -> Fake {
+    let mut d: Value = serde_json::from_str(json).unwrap();
+    let file = d["file"].as_str().unwrap().to_string();
+    let mut release: Release = serde_json::from_value(d["release"].take()).unwrap();
+    release.assets.retain(|a| a.name == file);
+    let s = |k: &str| d["tag"][k].as_str().unwrap().to_string();
+    let tag = TagRef::Annotated(Tag { sha: s("sha"), text: s("text"), signature: s("signature") });
+    Fake {
+        repo: serde_json::from_value(d["repo"].clone()).unwrap(),
+        release,
+        tag,
+        attestations: d["attestations"].as_array().unwrap().clone(),
+        keys: KEYS.into(),
+        sent: HashMap::new(),
+        asked: RefCell::default(),
+    }
+}
+
+impl Fake {
+    fn tag_mut(&mut self) -> &mut Tag {
+        let TagRef::Annotated(tag) = &mut self.tag else { panic!() };
+        tag
+    }
+}
+
+impl Forge for Fake {
+    fn repo(&self, _: &str) -> Result<Repo> {
+        self.asked.borrow_mut().push("repo");
+        Ok(self.repo.clone())
+    }
+    fn latest(&self, _: &str) -> Result<Option<Release>> {
+        self.asked.borrow_mut().push("latest");
+        Ok(Some(self.release.clone()))
+    }
+    fn tag(&self, _: &str, _: &str) -> Result<TagRef> {
+        Ok(self.tag.clone())
+    }
+    fn attestations(&self, _: &str, _: &str) -> Result<Vec<Value>> {
+        Ok(self.attestations.clone())
+    }
+    fn keys(&self, _: &str) -> Result<String> {
+        self.asked.borrow_mut().push("keys");
+        Ok(self.keys.clone())
+    }
+    fn download(&self, asset: &Asset, to: &mut dyn Write) -> Result<String> {
+        if let Some(text) = self.sent.get(&format!("text of {}", asset.name)) {
+            to.write_all(text.as_bytes())?;
+        }
+        match self.sent.get(&asset.name) {
+            Some(sha256) => Ok(sha256.clone()),
+            None => Ok(asset.sha256().unwrap_or("00").to_string()),
+        }
+    }
+}
+
+/// An Arch system with these packages. A file is what its name says.
+#[derive(Default)]
+struct Arch(HashMap<&'static str, &'static str>);
+
+impl System for Arch {
+    fn read(&self, file: &Path) -> Result<Meta> {
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let parts: Vec<&str> = name.trim_end_matches(".pkg.tar.zst").rsplitn(4, '-').collect();
+        let [arch, rel, ver, name] = parts[..] else { bail!("{name}") };
+        let needs =
+            if name == "blocker" { vec!["blocker-core".into(), "pyside6".into()] } else { vec!["python".into()] };
+        Ok(Meta { name: name.into(), version: format!("{ver}-{rel}"), arch: arch.into(), needs })
+    }
+    fn installed(&self, name: &str) -> Result<Option<String>> {
+        Ok(self.0.get(name).map(|v| v.to_string()))
+    }
+    fn newer(&self, a: &str, b: &str) -> Result<bool> {
+        let parts = |v: &str| v.split(['.', '-']).map(|x| x.parse().unwrap_or(0)).collect::<Vec<u32>>();
+        Ok(parts(a) > parts(b))
+    }
+}
+
+fn with<T>(forge: &Fake, system: &Arch, then: impl FnOnce(&Desk) -> T) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    then(&Desk {
+        forge,
+        family: Family::Pacman,
+        system,
+        machine: "x86_64",
+        downloads: dir.path().into(),
+        fetch_trust: Box::new(trust),
+        trust: OnceCell::new(),
+    })
+}
+
+fn offer(forge: &Fake) -> Result<crate::follow::Offer> {
+    with(forge, &Arch::default(), |d| d.offer("a/b", None, None, &[]))
+}
+
+fn followed(forge: &Fake, proof: Level) -> Followed {
+    let package = Family::Pacman.guess(&forge.release.assets[0].name).unwrap().to_string();
+    Followed {
+        repo: forge.repo.full_name.clone(),
+        id: forge.repo.id,
+        packages: vec![package],
+        key: Some(KEY.into()),
+        signed_by: None,
+        proof,
+    }
+}
+
+fn update(forge: &Fake, f: &Followed, have: &'static str) -> Result<Vec<Checked>> {
+    let name: &'static str = f.packages[0].clone().leak();
+    with(forge, &Arch(HashMap::from([(name, have)])), |d| d.update(f, &forge.release, KEYS))
+}
+
+fn why<T>(r: Result<T>) -> String {
+    format!("{:#}", r.err().expect("this has to be refused"))
+}
+
+// --- what is right ------------------------------------------------------------
+#[test]
+fn a_built_and_signed_release() {
+    let o = offer(&fake(BLOCKER)).unwrap();
+    assert_eq!((o.tag.as_str(), o.level()), ("v0.40.1", Level::Build));
+    let by = o.signer.unwrap();
+    assert_eq!((by.fingerprint.as_str(), by.name.as_str()), (KEY, "Shane Fagan <shane@performativenonsense.com>"));
+}
+
+#[test]
+fn a_signed_release_that_says_nothing_about_its_build() {
+    assert_eq!(offer(&fake(CHIMP)).unwrap().level(), Level::Release);
+}
+
+#[test]
+fn an_update_uses_the_pinned_key_and_not_what_github_has_now() {
+    let mut forge = fake(CHIMP);
+    forge.keys = String::new();
+    let new = update(&forge, &followed(&forge, Level::Release), "0.10.0-1").unwrap();
+    assert_eq!((new[0].meta.name.as_str(), new[0].meta.version.as_str()), ("chimp", "0.10.2-1"));
+    assert!(!forge.asked.borrow().contains(&"keys"));
+}
+
+// --- what is wrong ------------------------------------------------------------
+#[test]
+fn another_file_than_the_one_that_was_uploaded() {
+    let mut forge = fake(BLOCKER);
+    forge.sent.insert(forge.release.assets[0].name.clone(), "ab".repeat(32));
+    assert!(why(offer(&forge)).contains("isn't the file that was uploaded"));
+    // GitHub's checksum changed with it, as when the account was taken over
+    forge.release.assets[0].digest = Some(format!("sha256:{}", "ab".repeat(32)));
+    assert!(why(offer(&forge)).contains("statement about blocker-core"));
+    // or there is no statement about the new one at all
+    forge.attestations.clear();
+    assert!(offer(&forge).unwrap().unsigned.contains("nothing that links the files"));
+    let err = why(update(&forge, &followed(&forge, Level::Release), "0.40.0-1"));
+    assert!(err.contains("not signed, only a checksum") && err.contains("Before, it was"), "{err}");
+}
+
+#[test]
+fn a_checksum_file_that_says_something_else() {
+    let mut forge = fake(CHIMP);
+    let name = forge.release.assets[0].name.clone();
+    let mut sums = forge.release.assets[0].clone();
+    sums.name = "SHA256SUMS".into();
+    forge.release.assets.push(sums);
+    forge.sent.insert("text of SHA256SUMS".into(), format!("{}  {name}\n", "0".repeat(64)));
+    assert!(why(offer(&forge)).contains("doesn't match the release's SHA256SUMS"));
+    let right = forge.release.assets[0].sha256().unwrap().to_string();
+    forge.sent.insert("text of SHA256SUMS".into(), format!("{right} *{name}\n"));
+    assert!(offer(&forge).is_ok());
+}
+
+#[test]
+fn a_tag_signed_by_nobody_or_somebody_else() {
+    let mut forge = fake(CHIMP);
+    let f = followed(&forge, Level::Release);
+    forge.keys = String::new();
+    assert!(offer(&forge).unwrap().unsigned.contains("a key that isn't in the maintainer's GitHub account"));
+
+    let real = forge.tag.clone();
+    forge.tag = TagRef::Light;
+    let err = why(update(&forge, &f, "0.10.0-1"));
+    assert!(err.contains("only a name for a commit") && err.contains("the releases before were signed"), "{err}");
+
+    forge.tag = real;
+    let TagRef::Annotated(t) = &forge.tag else { panic!() };
+    let keys_of_another = KEYS; // both keys are in the account; the other one is pinned
+    let err = why(check_tag("v0.10.2", &TagRef::Annotated(t.clone()), keys_of_another, Some(OTHER_KEY)));
+    assert!(err.contains("you trust 4421"), "{err}");
+}
+
+#[test]
+fn a_tag_that_was_changed_or_moved() {
+    let mut forge = fake(CHIMP);
+    forge.tag_mut().text = forge.tag_mut().text.replace("0.10.2", "0.10.3");
+    assert!(why(offer(&forge)).contains("isn't what its ID says"));
+    // with the ID corrected, the signature doesn't fit any more
+    use sha1::{Digest, Sha1};
+    let t = forge.tag_mut();
+    let object = format!("{}{}", t.text, t.signature);
+    t.sha = hex::encode(Sha1::digest(format!("tag {}\0{object}", object.len())));
+    let err = why(check_tag("v0.10.3", &forge.tag, KEYS, Some(KEY)));
+    assert!(err.contains("isn't signed with the key you trust"), "{err}");
+    // a real, signed tag under another name
+    let forge = fake(CHIMP);
+    assert!(why(check_tag("v0.10.9", &forge.tag, KEYS, Some(KEY))).contains("for another tag"));
+}
+
+#[test]
+fn a_real_statement_about_something_else() {
+    // chimp's release, under Blocker's (really signed) tag
+    let (mut forge, chimp) = (fake(BLOCKER), fake(CHIMP));
+    forge.release.assets = chimp.release.assets.clone();
+    forge.attestations = chimp.attestations.clone();
+    let err = why(offer(&forge));
+    assert!(err.contains("another repository"), "{err}");
+    // the same repository, but another tag object
+    let mut forge = fake(CHIMP);
+    forge.release.tag_name = "v0.10.3".into();
+    let TagCheck::Signed { by, commit, .. } = check_tag("v0.10.2", &forge.tag, KEYS, None).unwrap() else { panic!() };
+    let signed = TagCheck::Signed { by, tag: "0".repeat(40), commit };
+    let sha = forge.release.assets[0].sha256().unwrap().to_string();
+    let t = trust().unwrap();
+    let err = why(crate::proof::check_file(&forge, &forge.repo, "v0.10.2", &signed, "f", &sha, &t));
+    assert!(err.contains("another tag object"), "{err}");
+    // built from another commit: the record of the build counts for nothing, the release's still does
+    let blocker = fake(BLOCKER);
+    let TagCheck::Signed { by, tag, .. } = check_tag("v0.40.1", &blocker.tag, KEYS, None).unwrap() else { panic!() };
+    let signed = TagCheck::Signed { by, tag, commit: "0".repeat(40) };
+    let sha = blocker.release.assets[0].sha256().unwrap().to_string();
+    let level = crate::proof::check_file(&blocker, &blocker.repo, "v0.40.1", &signed, "f", &sha, &t).unwrap();
+    assert_eq!(level, Level::Release);
+}
+
+#[test]
+fn a_statement_that_was_changed() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut forge = fake(CHIMP);
+    let evil = "ab".repeat(32);
+    let right = forge.release.assets[0].sha256().unwrap().to_string();
+    let at = forge.attestations[0].pointer_mut("/dsseEnvelope/payload").unwrap();
+    let text = String::from_utf8(STANDARD.decode(at.as_str().unwrap()).unwrap()).unwrap();
+    assert!(text.contains(&right));
+    *at = STANDARD.encode(text.replace(&right, &evil)).into();
+    forge.release.assets[0].digest = Some(format!("sha256:{evil}"));
+    assert!(why(offer(&forge)).contains("doesn't check out"));
+}
+
+#[test]
+fn less_proof_than_before() {
+    let forge = fake(CHIMP);
+    let err = why(update(&forge, &followed(&forge, Level::Build), "0.10.0-1"));
+    assert!(err.contains("released under a tag") && err.contains("Before, it was built from a commit"), "{err}");
+}
+
+#[test]
+fn a_repository_that_took_the_name() {
+    let mut forge = fake(CHIMP);
+    let f = followed(&forge, Level::Release);
+    forge.repo.id += 1;
+    assert!(why(update(&forge, &f, "0.10.0-1")).contains("another repository now"));
+}
+
+#[test]
+fn an_older_version() {
+    let forge = fake(CHIMP);
+    let f = followed(&forge, Level::Release);
+    assert!(why(update(&forge, &f, "0.11.0-1")).contains("older than the 0.11.0-1 you have"));
+    assert!(update(&forge, &f, "0.10.2-1").unwrap().is_empty());
+    let system = Arch(HashMap::from([("chimp", "0.11.0-1")]));
+    assert!(with(&forge, &system, |d| d.newer(&f)).unwrap().is_none());
+}
+
+// --- choosing -----------------------------------------------------------------
+fn asset(name: &str) -> Asset {
+    Asset { name: name.into(), size: 1, digest: Some(format!("sha256:{name}")), browser_download_url: String::new() }
+}
+
+#[test]
+fn the_check_asks_github_once_and_skips_what_was_removed() {
+    let forge = fake(CHIMP);
+    let f = followed(&forge, Level::Release);
+    let system = Arch(HashMap::from([("chimp", "0.10.0-1")]));
+    let (_, have) = with(&forge, &system, |d| d.newer(&f)).unwrap().unwrap();
+    assert_eq!(have, "0.10.0-1");
+    assert_eq!(*forge.asked.borrow(), ["latest"]);
+    assert!(with(&forge, &Arch::default(), |d| d.newer(&f)).unwrap().is_none());
+}
+
+#[test]
+fn a_release_with_several_packages() {
+    let mut forge = fake(CHIMP);
+    forge.tag = TagRef::Light;
+    let names = ["chimp-1.0-1-any.pkg.tar.zst", "blocker-1.0-1-any.pkg.tar.zst", "blocker-core-1.0-1-any.pkg.tar.zst"];
+    forge.release.assets = names.iter().map(|n| asset(n)).collect();
+    let picked = |forge: &Fake, system: &Arch, want: &[&str]| -> Result<Vec<String>> {
+        let want: Vec<String> = want.iter().map(|w| w.to_string()).collect();
+        let o = with(forge, system, |d| d.offer("a/b", None, None, &want))?;
+        Ok(o.packages.into_iter().map(|p| p.meta.name).collect())
+    };
+    let none = Arch::default();
+    assert_eq!(picked(&forge, &none, &[]).unwrap(), ["chimp"]); // named like the repository
+    assert_eq!(picked(&forge, &none, &["blocker"]).unwrap(), ["blocker", "blocker-core"]); // and what it needs
+    assert_eq!(picked(&forge, &Arch(HashMap::from([("blocker-core", "0.9-1")])), &[]).unwrap(), ["blocker-core"]);
+    assert!(why(picked(&forge, &none, &["kate"])).contains("has no package kate. It has: chimp, blocker"));
+    forge.repo.full_name = "shanefagan/things".into();
+    assert!(why(picked(&forge, &none, &[])).contains("Choose with --package"));
+}
+
+#[test]
+fn a_release_without_a_package_for_this_system() {
+    let mut forge = fake(CHIMP);
+    forge.release.assets = ["x_1_amd64.deb", "x-1-1.fc45.x86_64.rpm", "x-1.tar.xz"].iter().map(|n| asset(n)).collect();
+    let err = why(offer(&forge));
+    assert!(err.contains("has no Arch package for x86_64. It has only: .deb, .rpm, archive"), "{err}");
+}
+
+#[test]
+fn files_for_other_systems_and_debugging_are_left_out() {
+    let names = [
+        "bpfrag-0.19.4-1.fc45.src.rpm",
+        "bpfrag-0.19.4-1.fc45.x86_64.rpm",
+        "bpfrag-debuginfo-0.19.4-1.fc45.x86_64.rpm",
+        "bpfrag-debugsource-0.19.4-1.fc45.x86_64.rpm",
+        "bpfrag-0.19.4-1.fc45.aarch64.rpm",
+        "bpfrag_0.19.4-1_amd64.deb",
+        "bpfrag_0.19.4-1_arm64.deb",
+        "contextd-v0.10.0-amd64.deb",
+        "blocker_0.40.1-1_all.deb",
+        "SHA256SUMS",
+    ];
+    let assets: Vec<Asset> = names.iter().map(|n| asset(n)).collect();
+    let chosen = |f: Family, m: &str| f.choose(&assets, m).iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    assert_eq!(chosen(Family::Rpm, "x86_64"), ["bpfrag-0.19.4-1.fc45.x86_64.rpm"]);
+    assert_eq!(chosen(Family::Rpm, "aarch64"), ["bpfrag-0.19.4-1.fc45.aarch64.rpm"]);
+    assert_eq!(
+        chosen(Family::Deb, "x86_64"),
+        ["bpfrag_0.19.4-1_amd64.deb", "contextd-v0.10.0-amd64.deb", "blocker_0.40.1-1_all.deb"]
+    );
+    assert!(chosen(Family::Pacman, "x86_64").is_empty());
+}
+
+#[test]
+fn names_in_file_names() {
+    assert_eq!(Family::Pacman.guess("blocker-core-0.40.1-1-any.pkg.tar.zst"), Some("blocker-core"));
+    assert_eq!(Family::Deb.guess("blocker-core_0.40.1-1_all.deb"), Some("blocker-core"));
+    assert_eq!(Family::Deb.guess("contextd-v0.10.0-amd64.deb"), None);
+    assert_eq!(Family::Rpm.guess("blocker-core-0.40.1-1.fc45.noarch.rpm"), Some("blocker-core"));
+    assert_eq!(Family::Rpm.guess("contextd-v0.10.0-x86_64.rpm"), None);
+}
+
+#[test]
+fn distributions() {
+    let f = Family::from_os_release;
+    assert_eq!(f("ID=cachyos\nID_LIKE=arch\n"), Some(Family::Pacman));
+    assert_eq!(f("ID=ubuntu\nID_LIKE=debian\n"), Some(Family::Deb));
+    assert_eq!(f("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n"), Some(Family::Rpm));
+    assert_eq!(f("ID=nobara\nID_LIKE=\"rhel centos fedora\"\n"), Some(Family::Rpm));
+    assert_eq!(f("ID=nixos\n"), None);
+}
+
+#[test]
+fn small_words() {
+    assert_eq!(
+        (tag_version("v0.40.1"), tag_version("release-1.2"), tag_version("nightly")),
+        ("0.40.1", "1.2", "nightly")
+    );
+    assert_eq!((upstream("1:0.40.1-1"), upstream("0.19.2.r265.gc85e9c8-1")), ("0.40.1", "0.19.2.r265.gc85e9c8"));
+    assert_eq!(repo_name("https://github.com/shanefagan/chimp/releases").unwrap(), "shanefagan/chimp");
+    for bad in ["chimp", "a/..", "a/b c", "-/"] {
+        assert!(repo_name(bad).is_err(), "{bad}");
+    }
+    assert_eq!(tidy_fingerprint("351B B1F4 2821 DB17 E815  0A8F 4E29 164D 00A8 5202").unwrap(), KEY);
+    assert!(tidy_fingerprint("00A85202").is_err());
+}
+
+#[test]
+fn a_file_with_a_path_for_a_name() {
+    let mut forge = fake(CHIMP);
+    forge.release.assets[0].name = "../../x-1-1-any.pkg.tar.zst".into();
+    assert!(why(offer(&forge)).contains("is no name for a file"));
+}
+
+// --- keeping ------------------------------------------------------------------
+#[test]
+fn what_is_followed_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::at(dir.path().join("tagalong")).unwrap();
+    let f = followed(&fake(CHIMP), Level::Release);
+    store.put(f.clone(), Some("the key")).unwrap();
+    store.put(f, Some("the key")).unwrap();
+    let mut store = Store::at(dir.path().join("tagalong")).unwrap();
+    assert_eq!((store.repos.len(), store.key(KEY).unwrap().as_str()), (1, "the key"));
+    assert_eq!(store.get("SHANEFAGAN/chimp").unwrap().proof, Level::Release);
+    assert!(store.remove("shanefagan/chimp").unwrap() && !store.remove("shanefagan/chimp").unwrap());
+}
+
+#[test]
+fn root_compares_what_it_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::write(&a, "checked").unwrap();
+    let sha = "8ffb1bc7a0ebcc3ae4c2a0aa1ca3e3a5a5d8b0f4a4c9d2d7c9d0ce0f3b1d2e3f";
+    assert!(why(copy_checked(&a, &b, sha)).contains("changed after it was checked"));
+    use sha2::{Digest, Sha256};
+    std::fs::remove_file(&b).unwrap();
+    copy_checked(&a, &b, &hex::encode(Sha256::digest("checked"))).unwrap();
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "checked");
+}
