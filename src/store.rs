@@ -105,6 +105,12 @@ impl Store {
         std::fs::read_to_string(&path).with_context(|| format!("the key {} can't be read", path.display()))
     }
 
+    /// The repositories of this owner for which you trust a key, and its fingerprint.
+    pub fn trusted(&self, owner: &str) -> Vec<(&str, &str)> {
+        let theirs = |f: &&Followed| f.repo.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case(owner));
+        self.repos.iter().filter(theirs).filter_map(|f| Some((f.repo.as_str(), f.key.as_deref()?))).collect()
+    }
+
     pub fn remove(&mut self, repo: &str) -> Result<bool> {
         let before = self.repos.len();
         self.repos.retain(|r| !r.repo.eq_ignore_ascii_case(repo));
