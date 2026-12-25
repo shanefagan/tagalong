@@ -19,6 +19,73 @@ pub struct Checked {
     pub path: PathBuf,
     pub sha256: String,
     pub level: Level,
+    /// Whose key vouches for it.
+    pub by: Option<Signer>,
+}
+
+/// One release while it is looked at. What isn't needed isn't asked.
+struct Case<'a> {
+    repo: Repo,
+    release: Release,
+    /// The account whose keys count, if not the owner's.
+    signer: Option<&'a str>,
+    pinned: Option<&'a str>,
+    followed: Option<&'a Followed>,
+    keys: OnceCell<String>,
+    tag: OnceCell<TagCheck>,
+    sums: Option<Sums>,
+}
+
+impl Case<'_> {
+    fn new(repo: Repo, release: Release) -> Self {
+        let (keys, tag) = (OnceCell::new(), OnceCell::new());
+        Self { repo, release, signer: None, pinned: None, followed: None, keys, tag, sums: None }
+    }
+
+    /// Not for a repository that you follow without one.
+    fn wants_signature(&self) -> bool {
+        self.followed.is_none_or(|f| f.key.is_some())
+    }
+
+    fn accepts(&self, signer: &Signer) -> bool {
+        self.pinned.is_none_or(|key| key == signer.fingerprint)
+    }
+}
+
+/// The release's list of checksums.
+struct Sums {
+    name: String,
+    /// The SHA-256 and the name of each file.
+    files: Vec<(String, String)>,
+    by: Option<Signer>,
+    /// Why its signature doesn't count, if it has one.
+    why: String,
+}
+
+impl Sums {
+    fn of(&self, file: &str) -> Option<&str> {
+        self.files.iter().find(|(_, name)| name == file).map(|(sha256, _)| sha256.as_str())
+    }
+}
+
+/// `SHA256SUMS`, `checksums.txt`, `app_1.2_checksums.txt`
+fn is_sums(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let name = name.trim_end_matches(".txt");
+    ["sha256sums", "sha256sum", "checksums"].iter().any(|end| name.ends_with(end))
+}
+
+/// The file that this one is a signature of.
+fn signs(name: &str) -> Option<&str> {
+    [".asc", ".sig", ".gpg"].iter().find_map(|end| name.strip_suffix(end))
+}
+
+/// A line as `sha256sum` writes it.
+fn checksum(line: &str) -> Option<(String, String)> {
+    let (sha256, name) = line.split_once(char::is_whitespace)?;
+    let fine = sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit());
+    let name = name.trim_start().trim_start_matches('*').trim_start_matches("./");
+    (fine && !name.is_empty()).then(|| (sha256.to_lowercase(), name.to_string()))
 }
 
 pub struct Desk<'a> {
@@ -101,16 +168,96 @@ impl Desk<'_> {
         Ok(files)
     }
 
+    /// The list of checksums in a release, and who signed it.
+    fn sums(&self, case: &Case) -> Result<Option<Sums>> {
+        let small = |asset: &Asset| {
+            ensure!(asset.size <= 1 << 20, "{} is too large for a list of checksums", asset.name);
+            let mut out = Vec::new();
+            let sha256 = self.forge.download(&case.repo.full_name, asset, &mut out)?;
+            ensure!(asset.sha256().is_none_or(|s| s == sha256), "{} isn't the file that was uploaded", asset.name);
+            Ok(out)
+        };
+        let assets = &case.release.assets;
+        let list = assets.iter().find(|a| is_sums(&a.name));
+        let is_for = |of: &str| list.map_or(is_sums(of), |l| l.name == of); // SHA256SUMS.asc may be all there is
+        let signatures: Vec<&Asset> = assets.iter().filter(|a| signs(&a.name).is_some_and(is_for)).collect();
+        let Some(first) = list.or(signatures.first().copied()) else { return Ok(None) };
+        let mut text = list.map(small).transpose()?.unwrap_or_default();
+        let (mut by, mut why) = (None, String::new());
+        // There may be several, for different tools.
+        for signature in signatures.into_iter().filter(|_| case.wants_signature()) {
+            let name = &signature.name;
+            let data = small(signature)?;
+            let inside =
+                std::str::from_utf8(&data).ok().filter(|t| t.starts_with("-----BEGIN PGP SIGNED MESSAGE-----"));
+            let found = match inside {
+                Some(message) => proof::who_signed_text(message, self.keys(case)?).map(|(inside, by)| {
+                    text = inside.into_bytes();
+                    by
+                }),
+                None => proof::who_signed_file(&text, &data, self.keys(case)?),
+            };
+            match found {
+                Ok(Some(signer)) if case.accepts(&signer) => {
+                    (by, why) = (Some(signer), String::new());
+                    break;
+                }
+                Ok(Some(signer)) => why = format!("{name} is by another key ({})", signer.fingerprint),
+                Ok(None) => why = format!("{name} is by a key that isn't in the maintainer's GitHub account"),
+                Err(e) => why = format!("{name} doesn't count: {e:#}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&text).into_owned();
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let files: Vec<(String, String)> = lines.iter().filter_map(|l| checksum(l)).collect();
+        if by.is_some() && files.len() < lines.len() {
+            // The key may have signed something quite different that only has a line like this in it, such as a commit.
+            by = None;
+            why = "the signed list has something other than checksums in it".into();
+        }
+        Ok(Some(Sums { name: first.name.clone(), files, by, why }))
+    }
+
+    /// The keys that count: the one you trust, or for a new repository those in the maintainer's account.
+    fn keys<'c>(&self, case: &'c Case) -> Result<&'c str> {
+        if case.keys.get().is_none() {
+            let _ = case.keys.set(self.forge.keys(case.signer.unwrap_or(&case.repo.owner.login))?);
+        }
+        Ok(case.keys.get().expect("just set"))
+    }
+
+    fn tag<'c>(&self, case: &'c Case) -> Result<&'c TagCheck> {
+        if case.tag.get().is_none() {
+            let name = &case.release.tag_name;
+            let found = if case.wants_signature() {
+                let tag = self.forge.tag(&case.repo.full_name, name)?;
+                let keys = match &tag {
+                    TagRef::Annotated(t) if !t.signature.is_empty() => self.keys(case)?,
+                    _ => "",
+                };
+                proof::check_tag(name, &tag, keys, case.pinned)?
+            } else {
+                TagCheck::Unsigned(String::new())
+            };
+            if let (TagCheck::Unsigned(why), Some(Followed { key: Some(key), .. })) = (&found, case.followed) {
+                bail!("{why}, but the releases before were signed with {key}");
+            }
+            let _ = case.tag.set(found);
+        }
+        Ok(case.tag.get().expect("just set"))
+    }
+
     /// Downloads a file unless it is there, and compares it with the checksums there are.
-    fn fetch(&self, repo: &str, release: &Release, asset: &Asset) -> Result<(PathBuf, String)> {
+    fn fetch(&self, case: &Case, asset: &Asset) -> Result<(PathBuf, String)> {
         let fine = |s: &str| !s.contains(['/', '\0', '\n']) && !s.starts_with(['.', '-']);
         ensure!(fine(&asset.name), "{:?} is no name for a file", asset.name);
-        let dir = self.downloads.join(repo.replace('/', "_")).join(release.tag_name.replace('/', "_"));
+        let (repo, tag) = (&case.repo.full_name, &case.release.tag_name);
+        let dir = self.downloads.join(repo.replace('/', "_")).join(tag.replace('/', "_"));
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
         let path = dir.join(&asset.name);
-        let sums = release.assets.iter().find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS"));
+        let listed = case.sums.as_ref().and_then(|s| Some((s, s.of(&asset.name)?)));
         ensure!(
-            sums.is_some() || asset.sha256().is_some(),
+            listed.is_some() || asset.sha256().is_some(),
             "there is no checksum for {} to compare it with",
             asset.name
         );
@@ -127,47 +274,58 @@ impl Desk<'_> {
         if let Some(said) = asset.sha256() {
             ensure!(sha256 == said, "{} isn't the file that was uploaded: its checksum is another one", asset.name);
         }
-        if let Some(sums) = sums {
-            let mut text = Vec::new();
-            self.forge.download(repo, sums, &mut text)?;
-            let text = String::from_utf8_lossy(&text).into_owned();
-            let line = |l: &str| {
-                l.split_once(char::is_whitespace)
-                    .map(|(h, n)| (h.to_lowercase(), n.trim().trim_start_matches('*').to_string()))
-            };
-            if let Some((said, _)) = text.lines().filter_map(line).find(|(_, n)| *n == asset.name) {
-                ensure!(sha256 == said, "{} doesn't match the release's SHA256SUMS", asset.name);
-            }
+        if let Some((sums, said)) = listed {
+            ensure!(sha256 == said, "{} doesn't match the release's {}", asset.name, sums.name);
         }
         Ok((path, sha256))
     }
 
-    fn check(&self, repo: &Repo, release: &Release, signed: &TagCheck, asset: &Asset) -> Result<Checked> {
-        let (path, sha256) = self.fetch(&repo.full_name, release, asset)?;
-        let level = match signed {
-            TagCheck::Unsigned(_) => Level::Checksum,
-            TagCheck::Signed { .. } => {
-                proof::check_file(self.forge, repo, &release.tag_name, signed, &asset.name, &sha256, self.trust()?)?
-            }
+    /// Who signed this one file, if there is a signature next to it.
+    fn signer_of(&self, case: &Case, signature: &Asset, path: &Path) -> Result<Option<Signer>> {
+        ensure!(signature.size <= 1 << 16, "{} is too large for a signature", signature.name);
+        let mut data = Vec::new();
+        self.forge.download(&case.repo.full_name, signature, &mut data)?;
+        let found = proof::who_signed_file(&std::fs::read(path)?, &data, self.keys(case)?);
+        // One that doesn't count is as good as none. What there was before decides whether that is enough.
+        Ok(found.ok().flatten().filter(|s| case.accepts(s)))
+    }
+
+    fn check(&self, case: &Case, asset: &Asset) -> Result<Checked> {
+        let sums = case.sums.as_ref().filter(|s| s.of(&asset.name).is_some());
+        let mut by = sums.and_then(|s| s.by.clone());
+        let beside = case.release.assets.iter().filter(|a| signs(&a.name) == Some(asset.name.as_str()));
+        let beside: Vec<_> = beside.filter(|_| by.is_none() && case.wants_signature()).collect();
+        if by.is_none() && beside.is_empty() {
+            self.tag(case)?; // before anything is downloaded
+        }
+        let (path, sha256) = self.fetch(case, asset)?;
+        for signature in beside {
+            by = by.or(self.signer_of(case, signature, &path)?);
+        }
+        let (level, by) = match by {
+            Some(by) => (Level::Signed, Some(by)),
+            None => match self.tag(case)? {
+                TagCheck::Unsigned(_) => (Level::Checksum, None),
+                signed @ TagCheck::Signed { by, .. } => {
+                    let (repo, tag) = (&case.repo, &case.release.tag_name);
+                    let level = proof::check_file(self.forge, repo, tag, signed, &asset.name, &sha256, self.trust()?)?;
+                    (level, (level > Level::Checksum).then(|| by.clone()))
+                }
+            },
         };
         let meta = self.system.read(&path)?;
-        Ok(Checked { meta, path, sha256, level })
+        Ok(Checked { meta, path, sha256, level, by })
     }
 
     /// Checks the packages that `pick` names, and those from the same release that they need.
-    fn collect(
-        &self,
-        repo: &Repo,
-        release: &Release,
-        signed: &TagCheck,
-        pick: impl FnOnce(&[String]) -> Result<Vec<String>>,
-    ) -> Result<Vec<Checked>> {
+    fn collect(&self, case: &Case, pick: impl FnOnce(&[String]) -> Result<Vec<String>>) -> Result<Vec<Checked>> {
+        let (repo, release) = (&case.repo, &case.release);
         let mut known: Vec<(String, &Asset, Option<Checked>)> = Vec::new();
         for asset in self.files(&repo.full_name, release)? {
             match self.family.guess(&asset.name) {
                 Some(name) => known.push((name.to_string(), asset, None)),
                 None => {
-                    let done = self.check(repo, release, signed, asset)?;
+                    let done = self.check(case, asset)?;
                     known.push((done.meta.name.clone(), asset, Some(done)));
                 }
             }
@@ -184,7 +342,7 @@ impl Desk<'_> {
             };
             let done = match done {
                 Some(done) => done.clone(),
-                None => self.check(repo, release, signed, asset)?,
+                None => self.check(case, asset)?,
             };
             ensure!(done.meta.name == name, "{} is really the package {}", asset.name, done.meta.name);
             todo.extend(done.meta.needs.iter().filter(|n| names.contains(n)).cloned());
@@ -199,14 +357,12 @@ impl Desk<'_> {
         let repo = self.forge.repo(name)?;
         let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(&repo))?;
         self.files(&repo.full_name, &release)?; // before anything else is asked
-        let tag = self.forge.tag(&repo.full_name, &release.tag_name)?;
-        let keys = match &tag {
-            TagRef::Annotated(t) if !t.signature.is_empty() => self.forge.keys(signer.unwrap_or(&repo.owner.login))?,
-            _ => String::new(),
-        };
-        let signed = proof::check_tag(&release.tag_name, &tag, &keys, key)?;
+        let mut case = Case::new(repo, release);
+        (case.signer, case.pinned) = (signer, key);
+        case.sums = self.sums(&case)?;
+        let repo = &case.repo;
         let own = repo.full_name.split('/').nth(1).unwrap_or_default().to_lowercase();
-        let packages = self.collect(&repo, &release, &signed, |names| {
+        let packages = self.collect(&case, |names| {
             if !packages.is_empty() {
                 return Ok(packages.to_vec());
             }
@@ -225,19 +381,36 @@ impl Desk<'_> {
                 None => bail!("{} has several packages: {}. Choose with --package", repo.full_name, names.join(", ")),
             }
         })?;
-        let (signer, unsigned) = match signed {
-            TagCheck::Signed { by, .. } if packages.iter().all(|p| p.level > Level::Checksum) => {
-                (Some(by), String::new())
+        let signers: Vec<&Signer> = packages.iter().filter_map(|p| p.by.as_ref()).collect();
+        if let Some(other) = signers.iter().find(|s| s.fingerprint != signers[0].fingerprint) {
+            bail!(
+                "the packages are signed with different keys: {} and {}. Say which one you trust with --key",
+                signers[0].fingerprint,
+                other.fingerprint
+            );
+        }
+        let all = signers.len() == packages.len();
+        let signer = signers.first().filter(|_| all).map(|s| (*s).clone());
+        let mut unsigned = String::new();
+        if !all {
+            unsigned = match self.tag(&case)? {
+                TagCheck::Unsigned(why) => why.clone(),
+                TagCheck::Signed { .. } => {
+                    let how = if repo.private {
+                        "immutable releases do"
+                    } else {
+                        "immutable releases or build attestations do"
+                    };
+                    format!(
+                        "its tag is signed, but nothing that is signed links the files to it (a signed SHA256SUMS or {how} that)"
+                    )
+                }
+            };
+            if let Some(why) = case.sums.as_ref().map(|s| &s.why).filter(|w| !w.is_empty()) {
+                unsigned = format!("{unsigned}; and {why}");
             }
-            TagCheck::Signed { .. } => {
-                let how =
-                    if repo.private { "immutable releases do" } else { "immutable releases or build attestations do" };
-                let why = "its tag is signed, but GitHub signed nothing that links the files to it";
-                (None, format!("{why} ({how} that)"))
-            }
-            TagCheck::Unsigned(why) => (None, why),
-        };
-        Ok(Offer { repo, tag: release.tag_name, signer, unsigned, packages })
+        }
+        Ok(Offer { repo: case.repo, tag: case.release.tag_name, signer, unsigned, packages })
     }
 
     /// The version of the newest release and the one you have, if it is newer. Nothing is checked yet.
@@ -261,33 +434,27 @@ impl Desk<'_> {
 
     /// Checks a newer release as strictly as the first one.
     pub fn update(&self, f: &Followed, keys: &str) -> Result<Vec<Checked>> {
-        let repo = &self.forge.repo(&f.repo)?;
+        let repo = self.forge.repo(&f.repo)?;
         ensure!(
             repo.id == f.id,
             "{} is another repository now than the one you followed. If that's right, remove it and add it again",
             f.repo
         );
-        let release = &self.forge.latest(&repo.full_name)?.with_context(|| no_release(repo))?;
-        let signed = match &f.key {
-            None => TagCheck::Unsigned(String::new()),
-            Some(key) => {
-                let tag = self.forge.tag(&repo.full_name, &release.tag_name)?;
-                match proof::check_tag(&release.tag_name, &tag, keys, Some(key))? {
-                    TagCheck::Unsigned(why) => bail!("{why}, but the releases before were signed with {key}"),
-                    signed => signed,
-                }
-            }
-        };
+        let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(&repo))?;
+        let mut case = Case::new(repo, release);
+        (case.pinned, case.followed) = (f.key.as_deref(), Some(f));
+        let _ = case.keys.set(keys.to_string());
+        case.sums = self.sums(&case)?;
         let mut want = Vec::new();
         for p in &f.packages {
             if self.system.installed(p)?.is_some() {
                 want.push(p.clone());
             }
         }
-        let packages = self.collect(repo, release, &signed, |_| Ok(want))?;
+        let packages = self.collect(&case, |_| Ok(want))?;
         for p in &packages {
             ensure!(
-                p.level >= f.proof,
+                !p.level.is_less_than(f.proof),
                 "{} {} is {}. Before, it was {}. If the maintainer changed that on purpose, add the repository again",
                 p.meta.name,
                 p.meta.version,
@@ -295,7 +462,7 @@ impl Desk<'_> {
                 f.proof.words()
             );
         }
-        self.only_newer(packages)
+        self.only_newer(packages, &case.release.tag_name)
     }
 
     pub fn look(&self, p: &Checked) -> Result<Look> {
@@ -308,7 +475,7 @@ impl Desk<'_> {
     }
 
     /// Leaves out what is installed already, and refuses to go back.
-    pub fn only_newer(&self, packages: Vec<Checked>) -> Result<Vec<Checked>> {
+    pub fn only_newer(&self, packages: Vec<Checked>, tag: &str) -> Result<Vec<Checked>> {
         let mut out = Vec::new();
         for p in packages {
             if let Some(have) = self.system.installed(&p.meta.name)? {
@@ -321,6 +488,13 @@ impl Desk<'_> {
                 if have == p.meta.version {
                     continue;
                 }
+                // Only the tag is signed here, not what the package says about itself.
+                ensure!(
+                    p.level != Level::Release || self.system.newer(tag_version(tag), upstream(&have))?,
+                    "{} says it is version {}, but its tag {tag} isn't newer than the {have} you have",
+                    p.meta.name,
+                    p.meta.version
+                );
             }
             out.push(p);
         }

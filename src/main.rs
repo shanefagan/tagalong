@@ -328,7 +328,7 @@ fn run(command: Command) -> Result<u8> {
             };
             store.put(followed, offer.signer.as_ref().map(|s| s.armored.as_str()))?;
             println!("Following {}.", offer.repo.full_name);
-            let new = desk.only_newer(offer.packages)?;
+            let new = desk.only_newer(offer.packages, &offer.tag)?;
             if new.is_empty() || no_install {
                 return Ok(0);
             }
