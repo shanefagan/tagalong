@@ -22,7 +22,11 @@ case " $ID ${ID_LIKE:-} " in
     *" arch "*)
         pacman -Syu --noconfirm >/dev/null
         pacman -U --noconfirm ./tagalong-*-"$machine".pkg.tar.zst
-        old() { pacman -U --noconfirm "$files/$package-$before-1-any.pkg.tar.zst"; }
+        old() {
+            # from an address, pacman wants a signature next to it
+            curl -fsSLO --output-dir /tmp "$files/$package-$before-1-any.pkg.tar.zst"
+            pacman -U --noconfirm "/tmp/$package-$before-1-any.pkg.tar.zst"
+        }
         has() { pacman -Q "$package" | cut -d' ' -f2; }
         ;;
     *" debian "*)
