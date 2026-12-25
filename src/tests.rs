@@ -5,15 +5,17 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::brings::{Brings, Contents};
 use crate::follow::{Checked, Desk, repo_name};
-use crate::github::{Asset, Forge, Release, Repo, Tag, TagRef};
+use crate::github::{Asset, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
 use crate::proof::{Level, TagCheck, Trust, check_tag, tidy_fingerprint};
+use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store};
 
 const KEY: &str = "351BB1F42821DB17E8150A8F4E29164D00A85202";
@@ -90,7 +92,7 @@ impl Forge for Fake {
         self.asked.borrow_mut().push("keys");
         Ok(self.keys.clone())
     }
-    fn download(&self, asset: &Asset, to: &mut dyn Write) -> Result<String> {
+    fn download(&self, _: &str, asset: &Asset, to: &mut dyn Write) -> Result<String> {
         if let Some(text) = self.sent.get(&format!("text of {}", asset.name)) {
             to.write_all(text.as_bytes())?;
         }
@@ -156,6 +158,7 @@ fn followed(forge: &Fake, proof: Level) -> Followed {
     Followed {
         repo: forge.repo.full_name.clone(),
         id: forge.repo.id,
+        private: false,
         packages: vec![package],
         key: Some(KEY.into()),
         signed_by: None,
@@ -328,7 +331,13 @@ fn an_older_version() {
 
 // --- choosing -----------------------------------------------------------------
 fn asset(name: &str) -> Asset {
-    Asset { name: name.into(), size: 1, digest: Some(format!("sha256:{name}")), browser_download_url: String::new() }
+    Asset {
+        id: 0,
+        name: name.into(),
+        size: 1,
+        digest: Some(format!("sha256:{name}")),
+        browser_download_url: String::new(),
+    }
 }
 
 #[test]
@@ -676,4 +685,214 @@ fn a_real_archive_is_read_with_its_odd_names_and_rights() {
     assert_eq!(c.files, [("usr/bin/su x".to_string(), 0o4755), (X.to_string(), 0o644)].into());
     assert_eq!(c.texts[X], unit("User=x"));
     assert!(c.script.contains("post_install"));
+}
+
+// ---- private repositories ----
+
+/// Stands in for GitHub's API, its website and its file server, and writes down who was asked what, and
+/// with which token.
+struct Net {
+    address: String,
+    heard: Arc<Mutex<Vec<String>>>,
+}
+
+type Reply = (u16, String, String);
+
+fn serve(
+    name: &'static str,
+    heard: &Arc<Mutex<Vec<String>>>,
+    reply: impl Fn(&str, &str) -> Reply + Send + 'static,
+) -> Net {
+    use std::io::{BufRead, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let log = heard.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+            let head: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+            let Some(first) = head.first() else { continue };
+            let path = first.split(' ').nth(1).unwrap().to_string();
+            let token = head.iter().find_map(|l| l.strip_prefix("authorization: Bearer ")).unwrap_or("-").to_string();
+            log.lock().unwrap().push(format!("{name} {path} {token}"));
+            let (status, more, body) = reply(&path, &token);
+            let length = body.len();
+            let text = format!("HTTP/1.1 {status} x\r\n{more}content-length: {length}\r\nconnection: close\r\n\r\n");
+            let body = if first.starts_with("HEAD") { String::new() } else { body };
+            let _ = stream.write_all(format!("{text}{body}").as_bytes());
+        }
+    });
+    Net { address, heard: heard.clone() }
+}
+
+impl Net {
+    fn heard(&self) -> Vec<String> {
+        std::mem::take(&mut *self.heard.lock().unwrap())
+    }
+}
+
+/// me/open is public, me/secret is private and needs the token "mine", other/secret is somebody else's.
+fn internet(token: Option<&str>) -> (Net, GitHub) {
+    let heard = Arc::default();
+    let files = serve("files", &heard, |_, _| (200, String::new(), "the file".into()));
+    let to = files.address.clone();
+    let api = serve("api", &heard, move |path, token| {
+        let none = |status| (status, String::new(), "{}".to_string());
+        let ok = |body: &str| (200, String::new(), body.to_string());
+        match (path, token) {
+            ("/user", "mine") => (
+                200,
+                "github-authentication-token-expiration: 2027-12-25 10:00:00 UTC\r\nx-oauth-scopes: repo\r\n".into(),
+                r#"{"login": "me"}"#.into(),
+            ),
+            (_, "old") | ("/user", _) => none(401),
+            ("/repos/me/secret/attestations/sha256:00?per_page=30", "mine") => none(403),
+            ("/repos/me/open", _) => {
+                ok(r#"{"id": 1, "full_name": "me/open", "owner": {"login": "me"}, "private": false}"#)
+            }
+            ("/repos/me/secret", "mine") => {
+                ok(r#"{"id": 2, "full_name": "me/secret", "owner": {"login": "me"}, "private": true}"#)
+            }
+            ("/repos/me/secret/releases/latest", "mine") => ok(r#"{"tag_name": "v2", "assets": []}"#),
+            ("/repos/me/secret/releases/assets/7", "mine") => {
+                (302, format!("location: {to}/f?once\r\n"), String::new())
+            }
+            _ => none(404),
+        }
+    });
+    let site = serve("site", &heard, |path, _| match path {
+        "/me/open/releases/latest" => (302, "location: /me/open/releases/tag/v1\r\n".into(), String::new()),
+        "/me/open/releases/tag/v1" => (200, String::new(), String::new()),
+        _ => (404, String::new(), String::new()),
+    });
+    let find = |owner: &str| (owner == "me").then(|| "mine".to_string());
+    (files, GitHub::at(&api.address, &site.address, token.map(str::to_string), Box::new(find)).unwrap())
+}
+
+#[test]
+fn a_token_is_used_for_its_owners_private_repositories_only() {
+    let (net, github) = internet(None);
+    assert!(!github.repo("me/open").unwrap().private);
+    assert_eq!(github.latest_tag("me/open").unwrap().as_deref(), Some("v1"));
+    let site = ["site /me/open/releases/latest -", "site /me/open/releases/tag/v1 -"];
+    assert_eq!(net.heard(), [&["api /repos/me/open -"][..], &site].concat());
+
+    assert!(github.repo("me/secret").unwrap().private);
+    assert_eq!(github.latest_tag("me/secret").unwrap().as_deref(), Some("v2"));
+    assert_eq!(
+        net.heard(),
+        ["api /repos/me/secret -", "api /repos/me/secret mine", "api /repos/me/secret/releases/latest mine"]
+    );
+
+    assert!(why(github.repo("other/secret")).contains("If it is private, sign in first: tagalong login other"));
+    assert!(why(github.latest_tag("other/secret")).contains("tagalong login other"));
+    assert_eq!(net.heard(), ["api /repos/other/secret -", "site /other/secret/releases/latest -"]);
+    github.private("other/secret");
+    let e = github.latest_tag("other/secret").unwrap_err();
+    assert!(e.downcast_ref::<SignIn>().is_some() && e.to_string().contains("there is no token for other"));
+    assert!(net.heard().is_empty());
+}
+
+#[test]
+fn a_private_repository_needs_the_same_proof() {
+    let mut forge = fake(BLOCKER);
+    forge.repo.private = true;
+    assert_eq!(offer(&forge).unwrap().level(), Level::Build);
+    for bundle in &mut forge.attestations {
+        // as GitHub writes them for private repositories
+        bundle["verificationMaterial"]["tlogEntries"] = serde_json::json!([]);
+    }
+    let kinds = |f: &Fake| offer(f).map(|o| (o.level(), o.signer.is_some(), o.unsigned));
+    let (level, signed, _) = kinds(&forge).unwrap();
+    assert!(level == Level::Release && signed, "the statement about the release never has such an entry");
+    forge.attestations.remove(0); // only the build is left
+    let (level, signed, unsigned) = kinds(&forge).unwrap();
+    assert!(level == Level::Checksum && !signed && unsigned.contains("(immutable releases do that)"));
+    forge.repo.private = false;
+    assert!(why(offer(&forge)).contains("doesn't check out"), "a public one always has it");
+}
+
+#[test]
+fn a_followed_repository_that_is_known_to_be_private_is_asked_once() {
+    let (net, github) = internet(None);
+    github.private("me/secret");
+    assert_eq!(github.latest_tag("me/secret").unwrap().as_deref(), Some("v2"));
+    assert_eq!(net.heard(), ["api /repos/me/secret/releases/latest mine"]);
+}
+
+#[test]
+fn a_private_file_comes_through_the_api_and_the_token_stays_there() {
+    let (net, github) = internet(None);
+    github.private("me/secret");
+    let asset = |size| {
+        let (name, url) = ("x.deb".to_string(), "http://127.0.0.1:1/nobody".to_string());
+        Asset { id: 7, name, size, digest: None, browser_download_url: url }
+    };
+    let mut got = Vec::new();
+    let sha256 = github.download("me/secret", &asset(8), &mut got).unwrap();
+    assert_eq!(got, b"the file");
+    assert_eq!(sha256, hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"the file")));
+    assert_eq!(net.heard(), ["api /repos/me/secret/releases/assets/7 mine", "files /f?once -"]);
+    assert!(why(github.download("me/secret", &asset(7), &mut Vec::new())).contains("larger than GitHub says"));
+}
+
+#[test]
+fn a_token_that_ended_or_may_not_read_enough_says_what_to_do() {
+    let (_net, github) = internet(None);
+    assert!(github.repo("me/secret").is_ok());
+    let less = github.attestations("me/secret", "00").unwrap_err();
+    assert!(less.downcast_ref::<SignIn>().is_some());
+    assert!(less.to_string().contains("It needs to read Contents and Attestations. Make a new one: tagalong login me"));
+
+    let (_net, github) = internet(Some("old"));
+    assert!(why(github.repo("me/open")).contains("GitHub doesn't accept the token in GITHUB_TOKEN any more"));
+
+    let me = github.whose("mine").unwrap();
+    assert_eq!((me.login.as_str(), me.ends.as_deref(), me.scopes.as_deref()), ("me", Some("2027-12-25"), Some("repo")));
+    assert!(why(github.whose("nobodys")).contains("doesn't know this token"));
+}
+
+#[test]
+fn a_token_in_a_file_is_for_your_eyes_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::at(dir.path().join("tagalong"), false);
+    assert_eq!(secrets.find("me"), None);
+    assert!(!secrets.forget("me").unwrap());
+    let path = dir.path().join("tagalong/tokens/me");
+    for token in ["first", "second"] {
+        assert_eq!(secrets.keep("Me", token).unwrap(), Kept::File(path.clone()));
+        assert_eq!(secrets.find("ME").as_deref(), Some(token));
+    }
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
+    assert_eq!(secrets.find("you"), None);
+    assert!(secrets.forget("me").unwrap());
+    assert!(!path.exists());
+}
+
+/// `dbus-run-session -- sh -c 'echo x | gnome-keyring-daemon --unlock; cargo test the_keyring -- --ignored'`
+#[test]
+#[ignore = "needs a keyring, and writes to it"]
+fn the_keyring() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::at(dir.path().into(), true);
+    assert_eq!(secrets.keep("tagalong-Test", "first").unwrap(), Kept::Keyring);
+    assert_eq!(secrets.keep("tagalong-test", "second").unwrap(), Kept::Keyring);
+    assert_eq!(secrets.find("tagalong-test").as_deref(), Some("second"));
+    assert_eq!(secrets.find("tagalong-other"), None);
+    assert!(secrets.forget("tagalong-test").unwrap());
+    assert_eq!(secrets.find("tagalong-test"), None);
+    assert!(!dir.path().join("tokens").exists());
+}
+
+#[test]
+fn what_a_token_looks_like() {
+    assert_eq!(crate::secret::tidy(" github_pat_11AB_x\n").unwrap(), "github_pat_11AB_x");
+    assert!(crate::secret::tidy("\n").is_err());
+    assert!(crate::secret::tidy("two words").is_err());
+    let form = crate::secret::form("an-owner-with-a-name-as-long-as-possible");
+    assert!(form.contains("?name=tagalong-an-owner-with-a-name-as-long-as&"), "at most 40 letters: {form}");
+    assert!(form.ends_with("&contents=read&attestations=read"));
 }

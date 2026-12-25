@@ -55,6 +55,11 @@ impl Offer {
     }
 }
 
+fn no_release(repo: &Repo) -> String {
+    let hint = if repo.private { ", or the token may not read its contents" } else { "" };
+    format!("{} has no release{hint}", repo.full_name)
+}
+
 /// `owner/name`, also from an address.
 pub fn repo_name(text: &str) -> Result<String> {
     let name = text.trim().trim_end_matches('/').trim_end_matches(".git");
@@ -101,7 +106,7 @@ impl Desk<'_> {
         let fine = |s: &str| !s.contains(['/', '\0', '\n']) && !s.starts_with(['.', '-']);
         ensure!(fine(&asset.name), "{:?} is no name for a file", asset.name);
         let dir = self.downloads.join(repo.replace('/', "_")).join(release.tag_name.replace('/', "_"));
-        std::fs::create_dir_all(&dir)?;
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
         let path = dir.join(&asset.name);
         let sums = release.assets.iter().find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS"));
         ensure!(
@@ -114,7 +119,7 @@ impl Desk<'_> {
             Ok(have) if asset.sha256() == Some(have.as_str()) => have,
             _ => {
                 let part = dir.join("download.part");
-                let sha256 = self.forge.download(asset, &mut std::fs::File::create(&part)?)?;
+                let sha256 = self.forge.download(repo, asset, &mut std::fs::File::create(&part)?)?;
                 std::fs::rename(&part, &path)?;
                 sha256
             }
@@ -124,7 +129,7 @@ impl Desk<'_> {
         }
         if let Some(sums) = sums {
             let mut text = Vec::new();
-            self.forge.download(sums, &mut text)?;
+            self.forge.download(repo, sums, &mut text)?;
             let text = String::from_utf8_lossy(&text).into_owned();
             let line = |l: &str| {
                 l.split_once(char::is_whitespace)
@@ -192,8 +197,7 @@ impl Desk<'_> {
     /// Looks at a repository's newest release. `key` is a fingerprint you got from the maintainer.
     pub fn offer(&self, name: &str, signer: Option<&str>, key: Option<&str>, packages: &[String]) -> Result<Offer> {
         let repo = self.forge.repo(name)?;
-        let release =
-            self.forge.latest(&repo.full_name)?.with_context(|| format!("{} has no release", repo.full_name))?;
+        let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(&repo))?;
         self.files(&repo.full_name, &release)?; // before anything else is asked
         let tag = self.forge.tag(&repo.full_name, &release.tag_name)?;
         let keys = match &tag {
@@ -226,8 +230,10 @@ impl Desk<'_> {
                 (Some(by), String::new())
             }
             TagCheck::Signed { .. } => {
-                let why = "its tag is signed, but GitHub signed nothing that links the files to it (immutable releases or build attestations do that)";
-                (None, why.to_string())
+                let how =
+                    if repo.private { "immutable releases do" } else { "immutable releases or build attestations do" };
+                let why = "its tag is signed, but GitHub signed nothing that links the files to it";
+                (None, format!("{why} ({how} that)"))
             }
             TagCheck::Unsigned(why) => (None, why),
         };
@@ -261,7 +267,7 @@ impl Desk<'_> {
             "{} is another repository now than the one you followed. If that's right, remove it and add it again",
             f.repo
         );
-        let release = &self.forge.latest(&repo.full_name)?.with_context(|| format!("{} has no release", f.repo))?;
+        let release = &self.forge.latest(&repo.full_name)?.with_context(|| no_release(repo))?;
         let signed = match &f.key {
             None => TagCheck::Unsigned(String::new()),
             Some(key) => {

@@ -13,6 +13,9 @@ pub struct Followed {
     pub repo: String,
     /// GitHub's number for it: a name can be given up and taken by somebody else.
     pub id: u64,
+    /// Questions about it need a token.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     pub packages: Vec<String>,
     /// The fingerprint of the key that signs its tags. None: you allowed it without a signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,6 +45,10 @@ fn base(var: &str, home: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("HOME").context("HOME isn't set")?).join(home).join("tagalong"))
 }
 
+pub fn config_dir() -> Result<PathBuf> {
+    base("XDG_CONFIG_HOME", ".config")
+}
+
 pub fn cache_dir() -> Result<PathBuf> {
     base("XDG_CACHE_HOME", ".cache")
 }
@@ -55,7 +62,7 @@ fn write(path: &Path, text: &str) -> Result<()> {
 
 impl Store {
     pub fn open() -> Result<Self> {
-        Self::at(base("XDG_CONFIG_HOME", ".config")?)
+        Self::at(config_dir()?)
     }
 
     pub fn at(dir: PathBuf) -> Result<Self> {
