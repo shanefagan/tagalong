@@ -1,0 +1,12 @@
+[Unit]
+Description=Look for new releases of the GitHub repositories you follow
+Documentation=https://github.com/shanefagan/tagalong
+
+[Service]
+Type=oneshot
+# %h/.cargo/bin is where `just install` puts it
+ExecStart=/usr/bin/env PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin tagalong check --notify
+# 10: there are updates
+SuccessExitStatus=10
+NoNewPrivileges=yes
+Nice=10

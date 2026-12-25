@@ -1,0 +1,77 @@
+{
+ "repo": {
+  "id": 1443095855,
+  "full_name": "shanefagan/chimp",
+  "owner": {
+   "login": "shanefagan",
+   "id": 5565104
+  }
+ },
+ "release": {
+  "tag_name": "v0.10.2",
+  "assets": [
+   {
+    "name": "chimp-0.10.2-1-any.pkg.tar.zst",
+    "size": 526464,
+    "digest": "sha256:ed82b11933b00908f40ad875d54785fd3b9cd7d3e62f6d127330577ce927e116",
+    "browser_download_url": "https://github.com/shanefagan/chimp/releases/download/v0.10.2/chimp-0.10.2-1-any.pkg.tar.zst"
+   },
+   {
+    "name": "chimp-0.10.2-1.fc45.src.rpm",
+    "size": 623454,
+    "digest": "sha256:8c7078ec6c2b86dabe59a784e7ca4fc5b8b82a7898a82317358ad919242d7a33",
+    "browser_download_url": "https://github.com/shanefagan/chimp/releases/download/v0.10.2/chimp-0.10.2-1.fc45.src.rpm"
+   },
+   {
+    "name": "chimp-0.10.2-1.fc45.x86_64.rpm",
+    "size": 555792,
+    "digest": "sha256:003579fb18e212caec97fe4da62d404bfbe3059302e8a376cf7bb6817abffe99",
+    "browser_download_url": "https://github.com/shanefagan/chimp/releases/download/v0.10.2/chimp-0.10.2-1.fc45.x86_64.rpm"
+   },
+   {
+    "name": "chimp_0.10.2-1_all.deb",
+    "size": 141184,
+    "digest": "sha256:00cb6a851f86e15c10a3c9161dd9cfe19819e4b3040fed21de073c3920ed7d99",
+    "browser_download_url": "https://github.com/shanefagan/chimp/releases/download/v0.10.2/chimp_0.10.2-1_all.deb"
+   },
+   {
+    "name": "SHA256SUMS",
+    "size": 377,
+    "digest": "sha256:1ff00c9851b1fe0aa0c89a6dfe80b69314db5f76707091217784b7dd59eacd97",
+    "browser_download_url": "https://github.com/shanefagan/chimp/releases/download/v0.10.2/SHA256SUMS"
+   }
+  ]
+ },
+ "tag": {
+  "sha": "d66efb6dfbec1f8a71413c54be2df483220fd09e",
+  "text": "object 7da21039336e5fbb8c93ae25f5816796b1bc1e3c\ntype commit\ntag v0.10.2\ntagger Shane Fagan <shane@performativenonsense.com> 1797725532 +0000\n\nChimp 0.10.2\n\nInstall\n- Debian 13+ / Ubuntu 25.04+: sudo apt install ./chimp_0.10.2-1_all.deb\n- Fedora: sudo dnf install ./chimp-0.10.2-1.fc*.x86_64.rpm\n- Arch / CachyOS: sudo pacman -U chimp-0.10.2-1-any.pkg.tar.zst (or ./install.sh from a checkout)\nThen restart the service: systemctl --user restart chimp.service\n\nFixed\n- Drum kit zip imports now enforce actual decompressed byte limits (2 GiB total, 1 MiB manifest) while streaming instead of trusting zip headers, and guard against non-dict YAML manifests.\n- Drum kit manifests reject boolean values for integer version, pad and MIDI note fields.\n- Drum kit manifest, loop and sound saves now use unique atomic temporary files with cleanup on error.\n- Stopping FocusTracker cleans up the temporary KWin script file.\n",
+  "signature": "-----BEGIN PGP SIGNATURE-----\n\niHUEABYKAB0WIQQ1G7H0KCHbF+gVCo9OKRZNAKhSAgUCaycdXAAKCRBOKRZNAKhS\nArvHAQCWbks8kEyZ0tXjuZ+AeN6OfSOyl1f23Gjp28ZHe3iYUwEAgn7MzXSGhiW0\n4qeKBJ/in/v2Xsno2hfwQu7Nr6lVVwg=\n=WOzt\n-----END PGP SIGNATURE-----\n"
+ },
+ "file": "chimp-0.10.2-1-any.pkg.tar.zst",
+ "attestations": [
+  {
+   "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+   "verificationMaterial": {
+    "timestampVerificationData": {
+     "rfc3161Timestamps": [
+      {
+       "signedTimestamp": "MIICzzADAgEAMIICxgYJKoZIhvcNAQcCoIICtzCCArMCAQMxDTALBglghkgBZQMEAgIwgbsGCyqGSIb3DQEJEAEEoIGrBIGoMIGlAgEBBgkrBgEEAYO/MAIwMTANBglghkgBZQMEAgEFAAQgyraBigDMtdaB8iuLEcpPBvhO3yUsAkhvH7CQySOBwM4CFDjbKcGwMPdzkWnm/tfD/B72w3C3GA8yMDI2MTIyMDAwMTQzN1owAwIBAaA2pDQwMjEVMBMGA1UEChMMR2l0SHViLCBJbmMuMRkwFwYDVQQDExBUU0EgVGltZXN0YW1waW5noAAxggHdMIIB2QIBATBKMDIxFTATBgNVBAoTDEdpdEh1YiwgSW5jLjEZMBcGA1UEAxMQVFNBIGludGVybWVkaWF0ZQIUZfppENv+YUyNed9m5ULISIoRfTkwCwYJYIZIAWUDBAICoIIBBTAaBgkqhkiG9w0BCQMxDQYLKoZIhvcNAQkQAQQwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMDAwMTQzN1owPwYJKoZIhvcNAQkEMTIEMEc6S6PyTmJ+CryIwVVJeYdNbmHGYmmyMD+CxV7ksh1dHEOwJ1Eao80+u+7TXjazXDCBhwYLKoZIhvcNAQkQAi8xeDB2MHQwcgQgFpJJbgmfIl4t1o/aRFdBPY7EqgEPTiuXYHgHwqUXukswTjA2pDQwMjEVMBMGA1UEChMMR2l0SHViLCBJbmMuMRkwFwYDVQQDExBUU0EgaW50ZXJtZWRpYXRlAhRl+mkQ2/5hTI1532blQshIihF9OTAKBggqhkjOPQQDAwRmMGQCMHOJooF3r6xMaYzogih2fbOXOPW9uNQLBue5SNLimf5ys0haQAASc0FvnxOWx09QJAIwL67GxbPtARaXLOYvnA3wCQA1WHDonvJMYqHOiPkdfs8fml3Z/0JTHbZUDePs/KO7"
+      }
+     ]
+    },
+    "certificate": {
+     "rawBytes": "MIICKjCCAbCgAwIBAgIUc2byizEaAP5akRnX7jrC61H7k7YwCgYIKoZIzj0EAwMwODEVMBMGA1UEChMMR2l0SHViLCBJbmMuMR8wHQYDVQQDExZGdWxjaW8gSW50ZXJtZWRpYXRlIGwxMB4XDTI2MTEyMDAwMDAwMFoXDTI3MTEyMDAwMDAwMFowKjEVMBMGA1UEChMMR2l0SHViLCBJbmMuMREwDwYDVQQDEwhBdHRlc3RlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABPZ0g68KpMoRFsGqUtmRXDceKQXDqDJCbmvnvmi4Q6ASZ8Ch3YBUMdLpFsJNZELTBtosrdsZpKef3afxS3NU2tGjgaUwgaIwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMDMAwGA1UdEwEB/wQCMAAwHQYDVR0OBBYEFIA0YJZ4hFws1PnK6oZ5kewcQZ4fMB8GA1UdIwQYMBaAFOIHIHeUH8Q/94jzf19K4qv5Jl7eMC0GA1UdEQQmMCSGImh0dHBzOi8vZG90Y29tLnJlbGVhc2VzLmdpdGh1Yi5jb20wCgYIKoZIzj0EAwMDaAAwZQIwDg1wwO3A3kIp477C/8Y7UYqJfChcJ37t9kUa/EcsWH1qEwrbQ+pMwRcESshfHKVEAjEAqbU3yYDzUG9L6bHmp7lt0OMiTNeGnsa+zytJ69ncWqt4jmu1asdQV2l8IqpV78eB"
+    }
+   },
+   "dsseEnvelope": {
+    "payload": "eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCAic3ViamVjdCI6W3sidXJpIjoicGtnOmdpdGh1Yi9zaGFuZWZhZ2FuL2NoaW1wQHYwLjEwLjIiLCAiZGlnZXN0Ijp7InNoYTEiOiJkNjZlZmI2ZGZiZWMxZjhhNzE0MTNjNTRiZTJkZjQ4MzIyMGZkMDllIn19LCB7Im5hbWUiOiJjaGltcC0wLjEwLjItMS1hbnkucGtnLnRhci56c3QiLCAiZGlnZXN0Ijp7InNoYTI1NiI6ImVkODJiMTE5MzNiMDA5MDhmNDBhZDg3NWQ1NDc4NWZkM2I5Y2Q3ZDNlNjJmNmQxMjczMzA1NzdjZTkyN2UxMTYifX0sIHsibmFtZSI6ImNoaW1wLTAuMTAuMi0xLmZjNDUuc3JjLnJwbSIsICJkaWdlc3QiOnsic2hhMjU2IjoiOGM3MDc4ZWM2YzJiODZkYWJlNTlhNzg0ZTdjYTRmYzViOGI4MmE3ODk4YTgyMzE3MzU4YWQ5MTkyNDJkN2EzMyJ9fSwgeyJuYW1lIjoiY2hpbXAtMC4xMC4yLTEuZmM0NS54ODZfNjQucnBtIiwgImRpZ2VzdCI6eyJzaGEyNTYiOiIwMDM1NzlmYjE4ZTIxMmNhZWM5N2ZlNGRhNjJkNDA0YmZiZTMwNTkzMDJlOGEzNzZjZjdiYjY4MTdhYmZmZTk5In19LCB7Im5hbWUiOiJjaGltcF8wLjEwLjItMV9hbGwuZGViIiwgImRpZ2VzdCI6eyJzaGEyNTYiOiIwMGNiNmE4NTFmODZlMTVjMTBhM2M5MTYxZGQ5Y2ZlMTk4MTllNGIzMDQwZmVkMjFkZTA3M2MzOTIwZWQ3ZDk5In19LCB7Im5hbWUiOiJTSEEyNTZTVU1TIiwgImRpZ2VzdCI6eyJzaGEyNTYiOiIxZmYwMGM5ODUxYjFmZTBhYTBjODlhNmRmZTgwYjY5MzE0ZGI1Zjc2NzA3MDkxMjE3Nzg0YjdkZDU5ZWFjZDk3In19XSwgInByZWRpY2F0ZVR5cGUiOiJodHRwczovL2luLXRvdG8uaW8vYXR0ZXN0YXRpb24vcmVsZWFzZS92MC4yIiwgInByZWRpY2F0ZSI6eyJkYXRhYmFzZUlkIjoiNDg5NTY4OTE4IiwgIm93bmVySWQiOiI1NTY1MTA0IiwgInBhY2thZ2VJZCI6IjE0NDMwOTU4NTUiLCAicHVybCI6InBrZzpnaXRodWIvc2hhbmVmYWdhbi9jaGltcEB2MC4xMC4yIiwgInJlcG9zaXRvcnkiOiJzaGFuZWZhZ2FuL2NoaW1wIiwgInJlcG9zaXRvcnlJZCI6IjE0NDMwOTU4NTUiLCAidGFnIjoidjAuMTAuMiJ9fQ==",
+    "payloadType": "application/vnd.in-toto+json",
+    "signatures": [
+     {
+      "sig": "MEUCIHCgLFBSY8Jv6RGPC0hCvx+tjT7Jya3W1mAfdvMjg1+xAiEA7mCCSZeLcv8Qtc1ZXBDc3/CSez1gsmXXLL5ufhmaIgk="
+     }
+    ]
+   }
+  }
+ ]
+}
