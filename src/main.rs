@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use crate::follow::{Checked, Desk, repo_name};
+use crate::follow::{Ask, Checked, Desk, repo_name};
 use crate::github::{GitHub, SignIn};
 use crate::package::{Family, System, upstream};
 use crate::proof::{Level, Trust, tidy_fingerprint};
@@ -170,6 +170,15 @@ fn show_all(all: &brings::Brings) {
     }
 }
 
+/// The keys you trust for the owner of this repository.
+fn known_keys(store: &Store, repo: &str) -> Vec<String> {
+    let mut ids: Vec<&str> =
+        store.trusted(repo.split('/').next().unwrap_or_default()).iter().map(|(_, k)| *k).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().filter_map(|id| store.key(id).ok()).collect()
+}
+
 fn install(packages: &[Checked], downloads: &std::path::Path) -> Result<bool> {
     let files: Vec<_> = packages.iter().map(|p| (p.sha256.clone(), p.path.clone())).collect();
     let done = package::hand_over(&files)?;
@@ -263,7 +272,11 @@ fn run(command: Command) -> Result<u8> {
             unreachable!("handled above")
         }
         Command::Look { repo, packages } => {
-            let offer = desk.offer(&repo_name(&repo)?, None, None, &packages)?;
+            let offer = {
+                let name = repo_name(&repo)?;
+                let known = known_keys(&store, &name);
+                desk.offer(&name, &Ask { packages: &packages, known: &known, ..Ask::default() })?
+            };
             println!("{} {}", offer.repo.full_name, offer.tag);
             for p in &offer.packages {
                 println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
@@ -284,7 +297,9 @@ fn run(command: Command) -> Result<u8> {
         Command::Add { repo, key, signer, packages, allow_unsigned, no_install } => {
             let name = repo_name(&repo)?;
             let key = key.as_deref().map(tidy_fingerprint).transpose()?;
-            let offer = desk.offer(&name, signer.as_deref(), key.as_deref(), &packages)?;
+            let known = known_keys(&store, &name);
+            let ask_for = Ask { signer: signer.as_deref(), key: key.as_deref(), packages: &packages, known: &known };
+            let offer = desk.offer(&name, &ask_for)?;
             println!("{} {}", offer.repo.full_name, offer.tag);
             for p in &offer.packages {
                 println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
@@ -295,10 +310,18 @@ fn run(command: Command) -> Result<u8> {
                 Some(by) => {
                     println!("  key {}\n      {}", spaced(&by.fingerprint), by.name);
                     let known = before.as_deref() == Some(by.fingerprint.as_str());
+                    // Whose repository it is counts, and not who signed: anybody can copy a signed tag into theirs.
+                    let trusted = store.trusted(&offer.repo.owner.login);
+                    let same: Vec<&str> =
+                        trusted.iter().filter(|(_, k)| *k == by.fingerprint).map(|(repo, _)| *repo).collect();
                     if let Some(old) = before.filter(|_| !known) {
                         println!("  ⚠ Until now you trusted another key for it: {}", spaced(&old));
+                    } else if !known && !same.is_empty() {
+                        println!("  You trust this key already, for {}.", same.join(" and "));
+                    } else if !known && !trusted.is_empty() {
+                        println!("  ⚠ For {} you trust another key.", trusted[0].0);
                     }
-                    if key.is_none() && !known {
+                    if key.is_none() && !known && same.is_empty() {
                         println!(
                             "  GitHub says this key is the maintainer's. Compare it with their website if you can."
                         );

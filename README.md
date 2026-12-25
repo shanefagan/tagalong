@@ -4,18 +4,20 @@ Follows GitHub repositories you choose, checks who made their packages, and hand
 zypper. For projects that publish packages in their releases, but aren't in any distribution.
 
 ```
-$ tagalong add shanefagan/chimp
-shanefagan/chimp v0.10.2
-  chimp 0.10.2-1: released under a tag signed with this key
-    · the service chimp runs in your session
+$ tagalong add jo/clipboard
+jo/clipboard v1.4.0
+  clipboard 1.4.0-1: built from a commit signed with this key
+    · the service clipboard runs in your session
     · nothing in it runs as root by itself
-    · apps: Chimp Loop, Chimp
-    · commands: chimp, chimp-loop, chimpd
+    · app: Clipboard
+    · command: clipboard
   key 0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567
       Jo Example <jo@example.org>
   GitHub says this key is the maintainer's. Compare it with their website if you can.
 Trust this key for this repository from now on? [y/N]
 ```
+
+You are asked once for each maintainer: the next repository of theirs that is signed with the same key just works.
 
 | | |
 |---|---|
@@ -31,8 +33,20 @@ It installs nothing itself: your package manager does, asks as usual, and knows 
 
 ## Install
 
-With Rust and [just](https://just.systems): `just install`, then `just daily` for a check once a day with a
-notification. Without just, `cargo install --path . --locked`.
+Take the package for your system from the [newest release](https://github.com/shanefagan/tagalong/releases/latest) and
+install it with `pacman -U`, `apt install ./…` or `dnf install ./…`. Then let it follow itself:
+
+```
+tagalong add shanefagan/tagalong --key 351BB1F42821DB17E8150A8F4E29164D00A85202
+```
+
+From then on `tagalong update` updates tagalong too. For a check once a day with a notification:
+
+```
+systemctl --user enable --now tagalong.timer
+```
+
+It also builds with Rust and [just](https://just.systems): `just install`. That one isn't updated by itself.
 
 ## What is checked
 
@@ -46,7 +60,8 @@ one of these, best first. The key is the one you accepted when you added the rep
 | released under a tag signed with this key | the key signed the tag, and GitHub signed that the file belongs to it (an [immutable release](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)) |
 
 Somebody who takes over the GitHub account can't give you an update with the first two: they don't have the key. The
-third one is weaker. They could put a file of their own under a newer signed tag that has no immutable release yet.
+third one is weaker. They could put a file of their own under a newer signed tag that has no immutable release yet, or
+under one that they copied from another repository of the same maintainer.
 
 After that it is strict. It refuses a release that is signed with another key or not at all, that can be checked
 less well than the one before, or that is older than what you have, and a repository that only has the name of the
@@ -61,12 +76,12 @@ acts without being started: services and which of root's rights they have, insta
 sudo rules, udev rules, kernel modules, other package sources, and what starts with your session.
 
 ```
-$ tagalong look shanefagan/bpfrag
-shanefagan/bpfrag v0.19.4
-  bpfrag 0.19.4-1: released under a tag signed with this key
-    ⚠ the service bpfrag runs as root, with these of its rights: run code in the kernel, read every file, …
-    ⚠ a script runs as root when it's installed, updated or removed (41 lines)
-    · command: bpfrag
+$ tagalong look jo/netwatch
+jo/netwatch v0.3.1
+  netwatch 0.3.1-1: released under a tag signed with this key
+    ⚠ the service netwatch runs as root, with these of its rights: run code in the kernel, change the network
+    ⚠ a script runs as root when it's installed, updated or removed (12 lines)
+    · command: netwatch
     The script:
     │ …
 ```
@@ -80,10 +95,10 @@ says about itself, not what its programs do when they run.
 ## Private repositories
 
 ```
-$ tagalong login shanefagan
-To read shanefagan's private repositories, GitHub wants a token. Make one here:
+$ tagalong login jo
+To read jo's private repositories, GitHub wants a token. Make one here:
 
-  https://github.com/settings/personal-access-tokens/new?name=tagalong-shanefagan&…
+  https://github.com/settings/personal-access-tokens/new?name=tagalong-jo&…
 
 The form is filled in, so that it can only read. Choose the repositories under "Repository access".
 The token (it isn't shown when you paste it):

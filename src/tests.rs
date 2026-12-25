@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::brings::{Brings, Contents};
-use crate::follow::{Checked, Desk, repo_name};
+use crate::follow::{Ask, Checked, Desk, repo_name};
 use crate::github::{Asset, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
 use crate::proof::{Level, TagCheck, Trust, check_tag, tidy_fingerprint, who_signed_file};
@@ -19,8 +19,8 @@ use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store};
 
 const KEY: &str = "351BB1F42821DB17E8150A8F4E29164D00A85202";
-const OTHER_KEY: &str = "10FD05EEDD201B82EFC0CC61C0D5DC1C2E3768F0"; // also in that account
-const KEYS: &str = include_str!("../tests/data/shanefagan.asc");
+const OTHER_KEY: &str = MAKER; // also in that account
+const KEYS: &str = include_str!("../tests/data/keys.asc");
 const BLOCKER: &str = include_str!("../tests/data/blocker.json");
 const CHIMP: &str = include_str!("../tests/data/chimp.json");
 
@@ -150,7 +150,7 @@ fn with<T>(forge: &Fake, system: &Arch, then: impl FnOnce(&Desk) -> T) -> T {
 }
 
 fn offer(forge: &Fake) -> Result<crate::follow::Offer> {
-    with(forge, &Arch::default(), |d| d.offer("a/b", None, None, &[]))
+    with(forge, &Arch::default(), |d| d.offer("a/b", &Ask::default()))
 }
 
 fn followed(forge: &Fake, proof: Level) -> Followed {
@@ -359,7 +359,7 @@ fn a_release_with_several_packages() {
     forge.release.assets = names.iter().map(|n| asset(n)).collect();
     let picked = |forge: &Fake, system: &Arch, want: &[&str]| -> Result<Vec<String>> {
         let want: Vec<String> = want.iter().map(|w| w.to_string()).collect();
-        let o = with(forge, system, |d| d.offer("a/b", None, None, &want))?;
+        let o = with(forge, system, |d| d.offer("a/b", &Ask { packages: &want, ..Ask::default() }))?;
         Ok(o.packages.into_iter().map(|p| p.meta.name).collect())
     };
     let none = Arch::default();
@@ -647,7 +647,7 @@ fn the_desk_compares_with_what_is_installed() {
     system.1 = service.clone();
     let look = |system: &Arch| {
         with(&forge, system, |d| {
-            let p = d.offer("a/b", None, None, &[]).unwrap().packages.remove(0);
+            let p = d.offer("a/b", &Ask::default()).unwrap().packages.remove(0);
             let look = d.look(&p).unwrap();
             (look.all.findings.len(), look.new.map(|n| n.len()))
         })
@@ -1017,8 +1017,9 @@ fn a_list_whose_signature_doesnt_count() {
 #[test]
 fn only_the_key_you_trust_counts_for_a_list() {
     let mut forge = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
-    let with_key =
-        |forge: &Fake, key: &str| with(forge, &Arch::default(), |d| d.offer("a/b", None, Some(key), &[])).unwrap();
+    let with_key = |forge: &Fake, key: &str| {
+        with(forge, &Arch::default(), |d| d.offer("a/b", &Ask { key: Some(key), ..Ask::default() })).unwrap()
+    };
     assert_eq!(with_key(&forge, MAKER).level(), Level::Signed);
     let other = with_key(&forge, KEY);
     assert!(
@@ -1046,4 +1047,48 @@ fn the_two_best_proofs_are_as_good_as_each_other() {
     let both = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
     let f = Followed { proof: Build, ..by_maker(&both) };
     assert!(with(&both, &arch([("chimp", "0.10.0-1")]), |d| d.update(&f, MAKERS_KEY)).is_ok());
+}
+
+#[test]
+fn a_tag_in_a_repository_that_uses_sha256() {
+    let d: Value = serde_json::from_str(include_str!("../tests/data/signed/tag-sha256.json")).unwrap();
+    let s = |k: &str| d[k].as_str().unwrap().to_string();
+    let mut tag = Tag { sha: s("sha"), text: s("text"), signature: s("signature") };
+    let checked = check_tag("v1.0", &TagRef::Annotated(tag.clone()), &s("keys"), Some(&s("key"))).unwrap();
+    let TagCheck::Signed { commit, tag: id, .. } = checked else { panic!() };
+    assert_eq!((commit, id.len()), (s("commit"), 64));
+    tag.sha.replace_range(..2, "00");
+    assert!(why(check_tag("v1.0", &TagRef::Annotated(tag), &s("keys"), None)).contains("isn't what its ID says"));
+}
+
+#[test]
+fn a_key_you_trust_already_needs_nothing_from_github() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::at(dir.path().into()).unwrap();
+    let forge = fake(CHIMP);
+    store.put(Followed { repo: "Jo/one".into(), ..followed(&forge, Level::Release) }, Some(KEYS)).unwrap();
+    store.put(Followed { repo: "jo/two".into(), key: None, ..followed(&forge, Level::Release) }, None).unwrap();
+    store
+        .put(Followed { repo: "else/three".into(), key: Some(MAKER.into()), ..followed(&forge, Level::Release) }, None)
+        .unwrap();
+    assert_eq!(store.trusted("jo"), [("Jo/one", KEY)]);
+    assert!(store.trusted("j").is_empty());
+    assert_eq!(crate::known_keys(&store, "JO/new"), [KEYS.to_string()]);
+    assert!(crate::known_keys(&store, "else/new").is_empty(), "its key isn't there");
+
+    // The key is known: the account isn't asked, which may not even have it any more.
+    let known = [MAKERS_KEY.to_string(), KEYS.to_string()];
+    let ask = |forge: &Fake, known: &[String]| {
+        forge.asked.borrow_mut().clear();
+        let o = with(forge, &Arch::default(), |d| d.offer("a/b", &Ask { known, ..Ask::default() })).unwrap();
+        (o.signer.map(|s| s.fingerprint), forge.asked.borrow().contains(&"keys"))
+    };
+    let mut forge = fake(CHIMP);
+    forge.keys = String::new();
+    assert_eq!(ask(&forge, &known), (Some(KEY.into()), false));
+    let list = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
+    assert_eq!(ask(&list, &known), (Some(MAKER.into()), false));
+    // Another key than the ones that are known: GitHub is asked as for a new one.
+    let forge = fake(CHIMP);
+    assert_eq!(ask(&forge, &known[..1]), (Some(KEY.into()), true));
 }

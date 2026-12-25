@@ -23,6 +23,18 @@ pub struct Checked {
     pub by: Option<Signer>,
 }
 
+/// What you know about a repository beforehand.
+#[derive(Default)]
+pub struct Ask<'a> {
+    /// The account whose keys sign, if not the owner's.
+    pub signer: Option<&'a str>,
+    /// A fingerprint you got from the maintainer.
+    pub key: Option<&'a str>,
+    pub packages: &'a [String],
+    /// Keys you trust for other repositories of the same owner.
+    pub known: &'a [String],
+}
+
 /// One release while it is looked at. What isn't needed isn't asked.
 struct Case<'a> {
     repo: Repo,
@@ -31,6 +43,8 @@ struct Case<'a> {
     signer: Option<&'a str>,
     pinned: Option<&'a str>,
     followed: Option<&'a Followed>,
+    /// Keys you trust for other repositories of this owner. They are tried before GitHub is asked for any.
+    known: &'a [String],
     keys: OnceCell<String>,
     tag: OnceCell<TagCheck>,
     sums: Option<Sums>,
@@ -39,7 +53,7 @@ struct Case<'a> {
 impl Case<'_> {
     fn new(repo: Repo, release: Release) -> Self {
         let (keys, tag) = (OnceCell::new(), OnceCell::new());
-        Self { repo, release, signer: None, pinned: None, followed: None, keys, tag, sums: None }
+        Self { repo, release, signer: None, pinned: None, followed: None, known: &[], keys, tag, sums: None }
     }
 
     /// Not for a repository that you follow without one.
@@ -191,11 +205,13 @@ impl Desk<'_> {
             let inside =
                 std::str::from_utf8(&data).ok().filter(|t| t.starts_with("-----BEGIN PGP SIGNED MESSAGE-----"));
             let found = match inside {
-                Some(message) => proof::who_signed_text(message, self.keys(case)?).map(|(inside, by)| {
-                    text = inside.into_bytes();
-                    by
-                }),
-                None => proof::who_signed_file(&text, &data, self.keys(case)?),
+                Some(message) => self
+                    .with_keys(case, |keys| proof::who_signed_text(message, keys), |(_, by)| by.is_some())?
+                    .map(|(inside, by)| {
+                        text = inside.into_bytes();
+                        by
+                    }),
+                None => self.with_keys(case, |keys| proof::who_signed_file(&text, &data, keys), Option::is_some)?,
             };
             match found {
                 Ok(Some(signer)) if case.accepts(&signer) => {
@@ -226,16 +242,35 @@ impl Desk<'_> {
         Ok(case.keys.get().expect("just set"))
     }
 
+    /// Checks something with the keys that are known already, and only if none fits with those from GitHub.
+    fn with_keys<T>(
+        &self,
+        case: &Case,
+        check: impl Fn(&str) -> Result<T>,
+        fits: impl Fn(&T) -> bool,
+    ) -> Result<Result<T>> {
+        for keys in case.known {
+            if let Ok(found) = check(keys)
+                && fits(&found)
+            {
+                return Ok(Ok(found));
+            }
+        }
+        Ok(check(self.keys(case)?))
+    }
+
     fn tag<'c>(&self, case: &'c Case) -> Result<&'c TagCheck> {
         if case.tag.get().is_none() {
             let name = &case.release.tag_name;
             let found = if case.wants_signature() {
                 let tag = self.forge.tag(&case.repo.full_name, name)?;
-                let keys = match &tag {
-                    TagRef::Annotated(t) if !t.signature.is_empty() => self.keys(case)?,
-                    _ => "",
-                };
-                proof::check_tag(name, &tag, keys, case.pinned)?
+                match &tag {
+                    TagRef::Annotated(t) if !t.signature.is_empty() => {
+                        let signed = |c: &TagCheck| matches!(c, TagCheck::Signed { .. });
+                        self.with_keys(case, |keys| proof::check_tag(name, &tag, keys, case.pinned), signed)??
+                    }
+                    _ => proof::check_tag(name, &tag, "", case.pinned)?,
+                }
             } else {
                 TagCheck::Unsigned(String::new())
             };
@@ -285,7 +320,8 @@ impl Desk<'_> {
         ensure!(signature.size <= 1 << 16, "{} is too large for a signature", signature.name);
         let mut data = Vec::new();
         self.forge.download(&case.repo.full_name, signature, &mut data)?;
-        let found = proof::who_signed_file(&std::fs::read(path)?, &data, self.keys(case)?);
+        let file = std::fs::read(path)?;
+        let found = self.with_keys(case, |keys| proof::who_signed_file(&file, &data, keys), Option::is_some)?;
         // One that doesn't count is as good as none. What there was before decides whether that is enough.
         Ok(found.ok().flatten().filter(|s| case.accepts(s)))
     }
@@ -352,13 +388,14 @@ impl Desk<'_> {
         Ok(out)
     }
 
-    /// Looks at a repository's newest release. `key` is a fingerprint you got from the maintainer.
-    pub fn offer(&self, name: &str, signer: Option<&str>, key: Option<&str>, packages: &[String]) -> Result<Offer> {
+    /// Looks at a repository's newest release.
+    pub fn offer(&self, name: &str, ask: &Ask) -> Result<Offer> {
+        let packages = ask.packages;
         let repo = self.forge.repo(name)?;
         let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(&repo))?;
         self.files(&repo.full_name, &release)?; // before anything else is asked
         let mut case = Case::new(repo, release);
-        (case.signer, case.pinned) = (signer, key);
+        (case.signer, case.pinned, case.known) = (ask.signer, ask.key, ask.known);
         case.sums = self.sums(&case)?;
         let repo = &case.repo;
         let own = repo.full_name.split('/').nth(1).unwrap_or_default().to_lowercase();

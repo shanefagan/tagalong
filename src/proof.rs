@@ -19,7 +19,8 @@ use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, S
 use pgp::types::{KeyDetails, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha1::{Digest, Sha1};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use sigstore_trust_root::{SigstoreInstance, TrustedRoot, TufConfig};
 use sigstore_verify::types::{Bundle, Sha256Hash};
 use sigstore_verify::{VerificationPolicy, verify};
@@ -193,9 +194,13 @@ pub fn check_tag(name: &str, tag: &TagRef, keys: &str, pinned: Option<&str>) -> 
         )));
     }
     let object = format!("{}{}", tag.text, tag.signature);
-    let mut hash = Sha1::new();
-    hash.update(format!("tag {}\0{object}", object.len()));
-    ensure!(hex::encode(hash.finalize()) == tag.sha, "the tag {name} isn't what its ID says");
+    let object = format!("tag {}\0{object}", object.len());
+    // Since December 2026 a repository on GitHub can have either.
+    let id = match tag.sha.len() {
+        64 => hex::encode(Sha256::digest(object)),
+        _ => hex::encode(Sha1::digest(object)),
+    };
+    ensure!(id == tag.sha, "the tag {name} isn't what its ID says");
 
     let (signature, _) = DetachedSignature::from_string(&tag.signature)
         .with_context(|| format!("the signature of the tag {name} can't be read"))?;
@@ -251,7 +256,9 @@ fn is_release(
     ensure!(text(said, "/predicate/repositoryId") == repo.id.to_string(), "it is about another repository");
     ensure!(text(said, "/predicate/tag") == name, "it is about another tag");
     let named = said.pointer("/subject").and_then(Value::as_array).into_iter().flatten();
-    let ok = named.into_iter().any(|s| text(s, "/uri").starts_with("pkg:github/") && text(s, "/digest/sha1") == tag);
+    // sha1, or whatever the repository has
+    let has = |s: &Value| s.pointer("/digest").and_then(Value::as_object).is_some_and(|d| d.values().any(|v| v == tag));
+    let ok = named.into_iter().any(|s| text(s, "/uri").starts_with("pkg:github/") && has(s));
     ensure!(ok, "it is about another tag object of the same name");
     Ok(())
 }
