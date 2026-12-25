@@ -6,6 +6,7 @@ mod follow;
 mod github;
 mod package;
 mod proof;
+mod secret;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -18,10 +19,11 @@ use anyhow::{Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
 use crate::follow::{Checked, Desk, repo_name};
-use crate::github::GitHub;
+use crate::github::{GitHub, SignIn};
 use crate::package::{Family, System, upstream};
 use crate::proof::{Level, Trust, tidy_fingerprint};
-use crate::store::{Followed, Store, cache_dir};
+use crate::secret::{Kept, Secrets};
+use crate::store::{Followed, Store, cache_dir, config_dir};
 
 /// There are updates (the exit status of `check`).
 const UPDATES: u8 = 10;
@@ -81,6 +83,13 @@ enum Command {
     List,
     /// Stop following a repository. Its packages stay installed
     Remove { repo: String },
+    /// Keep a token from GitHub that reads somebody's private repositories. It is used for nothing else
+    Login {
+        /// Whose repositories: the first part of owner/name
+        owner: String,
+    },
+    /// Forget that token
+    Logout { owner: String },
     #[command(hide = true)]
     InstallChecked { files: Vec<String> },
 }
@@ -170,13 +179,75 @@ fn install(packages: &[Checked], downloads: &std::path::Path) -> Result<bool> {
     Ok(done)
 }
 
+fn tell(title: &str, text: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=tagalong", "--icon=system-software-update", "--hint=boolean:suppress-sound:true"])
+        .args([title, text])
+        .status();
+}
+
+/// The owner in `owner`, `owner/name` or an address.
+fn owner_name(text: &str) -> Result<String> {
+    let whole = if text.contains('/') { text.to_string() } else { format!("{text}/x") };
+    Ok(repo_name(&whole)?.split('/').next().unwrap_or_default().to_string())
+}
+
+fn login(github: &GitHub, owner: &str) -> Result<u8> {
+    let owner = owner_name(owner)?;
+    let mut text = String::new();
+    if std::io::stdin().is_terminal() {
+        println!("To read {owner}'s private repositories, GitHub wants a token. Make one here:\n");
+        println!("  {}\n", secret::form(&owner));
+        println!(
+            "The form is filled in, so that it can only read. Choose the repositories under \"Repository access\"."
+        );
+        text = rpassword::prompt_password("The token (it isn't shown when you paste it): ")?;
+    } else {
+        std::io::stdin().read_line(&mut text)?;
+    }
+    let token = secret::tidy(&text)?;
+    let about = github.whose(token)?;
+    print!("GitHub knows it as a token of {}", about.login);
+    println!("{}", about.ends.map(|day| format!(", until {day}.")).unwrap_or_else(|| ". It has no end.".into()));
+    if let Some(scopes) = about.scopes {
+        println!(
+            "⚠ It is one of the old kind, which may do more than read ({scopes}). One made with the form is safer."
+        );
+    }
+    match Secrets::at(config_dir()?, true).keep(&owner, token)? {
+        Kept::Keyring => println!("It is in your keyring now."),
+        Kept::File(path) => {
+            println!("There is no keyring here that takes it, so it is in a file only you can read: {}", path.display())
+        }
+    }
+    println!("Go on with: tagalong add {owner}/…");
+    Ok(0)
+}
+
+fn logout(owner: &str) -> Result<u8> {
+    let owner = owner_name(owner)?;
+    ensure!(Secrets::at(config_dir()?, true).forget(&owner)?, "there is no token for {owner}");
+    println!("The token for {owner} is gone from here. To end it for good, delete it on GitHub:");
+    println!("  https://github.com/settings/personal-access-tokens");
+    Ok(0)
+}
+
 fn run(command: Command) -> Result<u8> {
     if let Command::InstallChecked { files } = &command {
         return Ok(u8::from(!package::install_checked(files)?));
     }
     let mut store = Store::open()?;
+    let secrets = Secrets::at(config_dir()?, true);
+    let github = GitHub::new(Box::new(move |owner| secrets.find(owner)))?;
+    match &command {
+        Command::Login { owner } => return login(&github, owner),
+        Command::Logout { owner } => return logout(owner),
+        _ => {}
+    }
+    for f in store.repos.iter().filter(|f| f.private) {
+        github.private(&f.repo);
+    }
     let family = Family::detect()?;
-    let github = GitHub::new()?;
     let cache = cache_dir()?;
     let desk = Desk {
         forge: &github,
@@ -188,7 +259,9 @@ fn run(command: Command) -> Result<u8> {
         trust: OnceCell::new(),
     };
     match command {
-        Command::InstallChecked { .. } => unreachable!("handled above"),
+        Command::InstallChecked { .. } | Command::Login { .. } | Command::Logout { .. } => {
+            unreachable!("handled above")
+        }
         Command::Look { repo, packages } => {
             let offer = desk.offer(&repo_name(&repo)?, None, None, &packages)?;
             println!("{} {}", offer.repo.full_name, offer.tag);
@@ -247,6 +320,7 @@ fn run(command: Command) -> Result<u8> {
             let followed = Followed {
                 repo: offer.repo.full_name.clone(),
                 id: offer.repo.id,
+                private: offer.repo.private,
                 packages: offer.packages.iter().map(|p| p.meta.name.clone()).collect(),
                 key: offer.signer.as_ref().map(|s| s.fingerprint.clone()),
                 signed_by: offer.signer.as_ref().map(|s| s.name.clone()),
@@ -261,7 +335,7 @@ fn run(command: Command) -> Result<u8> {
             Ok(u8::from(!install(&new, &desk.downloads)?))
         }
         Command::Check { notify } => {
-            let (mut found, mut failed) = (Vec::new(), false);
+            let (mut found, mut failed, mut turned_away) = (Vec::new(), false, Vec::new());
             for f in &store.repos {
                 match desk.newer(f) {
                     Ok(None) => {}
@@ -272,19 +346,19 @@ fn run(command: Command) -> Result<u8> {
                     Err(e) => {
                         eprintln!("tagalong: {}: {e:#}", f.repo);
                         failed = true;
+                        if let Some(why) = e.downcast_ref::<SignIn>().map(SignIn::to_string) {
+                            turned_away.push(why);
+                        }
                     }
                 }
             }
             if notify && !found.is_empty() {
-                let _ = std::process::Command::new("notify-send")
-                    .args([
-                        "--app-name=tagalong",
-                        "--icon=system-software-update",
-                        "--hint=boolean:suppress-sound:true",
-                    ])
-                    .arg("New releases")
-                    .arg(format!("{}\nInstall with: tagalong update", found.join(", ")))
-                    .status();
+                tell("New releases", &format!("{}\nInstall with: tagalong update", found.join(", ")));
+            }
+            turned_away.dedup();
+            if notify && !turned_away.is_empty() {
+                // otherwise there would just be no updates any more
+                tell("Private repositories can't be checked", &turned_away.join("\n"));
             }
             if store.repos.is_empty() {
                 println!("You follow nothing yet: tagalong add owner/name");
@@ -349,7 +423,7 @@ fn run(command: Command) -> Result<u8> {
                 println!("You follow nothing yet: tagalong add owner/name");
             }
             for f in &store.repos {
-                println!("{}", f.repo);
+                println!("{}{}", f.repo, if f.private { " (private)" } else { "" });
                 for p in &f.packages {
                     println!("  {p} {}", family.installed(p)?.unwrap_or_else(|| "(not installed)".into()));
                 }

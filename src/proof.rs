@@ -254,6 +254,10 @@ pub fn check_file(
         let found = if kind.starts_with("https://in-toto.io/attestation/release/") {
             is_release(&bundle, &said, sha256, repo, name, tag, trust).map(|()| Level::Release)
         } else if kind == "https://slsa.dev/provenance/v1" {
+            let logged = bundle.pointer("/verificationMaterial/tlogEntries").and_then(Value::as_array);
+            if repo.private && logged.is_none_or(Vec::is_empty) {
+                continue; // signed with other certificates than public ones, which isn't supported yet
+            }
             is_build(&bundle, &said, sha256, repo, name, commit, trust).map(|()| Level::Build)
         } else {
             continue; // about something else, such as a list of parts

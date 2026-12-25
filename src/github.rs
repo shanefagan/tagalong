@@ -1,6 +1,8 @@
 //! What GitHub says about a repository and its releases. None of it is believed without a signature,
 //! see `proof`.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::Duration;
 
@@ -20,10 +22,14 @@ pub struct Repo {
     pub id: u64,
     pub full_name: String,
     pub owner: Owner,
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Asset {
+    #[serde(default)]
+    pub id: u64,
     pub name: String,
     pub size: u64,
     #[serde(default)]
@@ -71,13 +77,42 @@ pub trait Forge {
     /// The OpenPGP keys of an account.
     fn keys(&self, login: &str) -> Result<String>;
     /// Writes the file and returns its SHA-256.
-    fn download(&self, asset: &Asset, to: &mut dyn Write) -> Result<String>;
+    fn download(&self, repo: &str, asset: &Asset, to: &mut dyn Write) -> Result<String>;
 }
+
+/// GitHub wants to know who asks, and there is no token, or not any more. Only you can do something about it.
+#[derive(Debug)]
+pub struct SignIn(String);
+
+impl std::fmt::Display for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignIn {}
+
+type Find = Box<dyn Fn(&str) -> Option<String>>;
 
 pub struct GitHub {
     runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
+    api: String,
+    site: String,
+    /// From the environment. It is used for everything.
     token: Option<String>,
+    /// Finds the token for an owner. It is used for their private repositories and nothing else.
+    find: Find,
+    found: RefCell<HashMap<String, Option<String>>>,
+    private: RefCell<HashSet<String>>,
+}
+
+/// What GitHub knows about a token.
+pub struct Token {
+    pub login: String,
+    pub ends: Option<String>,
+    /// What an old kind of token may do. The new kind has it on GitHub's website only.
+    pub scopes: Option<String>,
 }
 
 enum Answer<T> {
@@ -86,44 +121,138 @@ enum Answer<T> {
 }
 
 impl GitHub {
-    pub fn new() -> Result<Self> {
+    pub fn new(find: Find) -> Result<Self> {
+        let token = ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|k| std::env::var(k).ok()).filter(|t| !t.is_empty());
+        Self::at("https://api.github.com", "https://github.com", token, find)
+    }
+
+    pub fn at(api: &str, site: &str, token: Option<String>, find: Find) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let client = reqwest::Client::builder()
             .user_agent(concat!("tagalong/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(30))
-            .https_only(true)
+            .https_only(api.starts_with("https://"))
             .build()?;
-        let token = ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|k| std::env::var(k).ok()).filter(|t| !t.is_empty());
-        Ok(Self { runtime, client, token })
+        let (found, private) = (RefCell::default(), RefCell::default());
+        Ok(Self { runtime, client, api: api.into(), site: site.into(), token, find, found, private })
+    }
+
+    fn is_private(&self, repo: &str) -> bool {
+        self.private.borrow().contains(&repo.to_lowercase())
+    }
+
+    /// From now on, questions about this repository are asked with its owner's token.
+    pub fn private(&self, repo: &str) {
+        self.private.borrow_mut().insert(repo.to_lowercase());
+    }
+
+    fn owners(&self, repo: &str) -> Option<String> {
+        let owner = owner(repo).to_lowercase();
+        self.found.borrow_mut().entry(owner.clone()).or_insert_with(|| (self.find)(&owner)).clone()
+    }
+
+    /// GitHub says that there is no such repository. If there is a token that may see it, it's worth asking again.
+    fn may_be_private(&self, repo: &str) -> bool {
+        let again = !self.is_private(repo) && (self.token.is_some() || self.owners(repo).is_some());
+        if again {
+            self.private(repo);
+        }
+        again
+    }
+
+    fn token_for(&self, repo: &str) -> Result<Option<String>> {
+        if self.token.is_some() || !self.is_private(repo) {
+            return Ok(self.token.clone());
+        }
+        let owner = owner(repo);
+        let why =
+            || SignIn(format!("{repo} is private, and there is no token for {owner}. Sign in: tagalong login {owner}"));
+        Ok(Some(self.owners(repo).ok_or_else(why)?))
+    }
+
+    fn no_such(&self, repo: &str) -> anyhow::Error {
+        let owner = owner(repo);
+        if self.is_private(repo) {
+            return anyhow::anyhow!(
+                "GitHub has no repository {repo}, or the token for {owner} isn't allowed to see it (tagalong login {owner} makes another)"
+            );
+        }
+        anyhow::anyhow!(
+            "there is no public repository {repo} on GitHub. If it is private, sign in first: tagalong login {owner}"
+        )
+    }
+
+    /// Asks GitHub whose token it is.
+    pub fn whose(&self, token: &str) -> Result<Token> {
+        self.block_on(async {
+            let ask = self.client.get(format!("{}/user", self.api)).bearer_auth(token);
+            let answer = ask.send().await.map_err(reqwest::Error::without_url).context("GitHub can't be reached")?;
+            match answer.status().as_u16() {
+                200 => {}
+                401 => bail!("GitHub doesn't know this token, or it has ended"),
+                other => bail!("GitHub answered {other}"),
+            }
+            let word = |key: &str| Some(answer.headers().get(key)?.to_str().ok()?.trim().to_string());
+            let ends = word("github-authentication-token-expiration");
+            let scopes = word("x-oauth-scopes").filter(|s| !s.is_empty());
+            let who: Owner = answer.json().await?;
+            Ok(Token { login: who.login, ends: ends.map(|e| e.chars().take(10).collect()), scopes })
+        })
     }
 
     pub fn block_on<F: Future>(&self, work: F) -> F::Output {
         self.runtime.block_on(work)
     }
 
-    fn api<T: DeserializeOwned>(&self, path: &str) -> Result<Answer<T>> {
+    /// Asks about a repository; `path` is what comes after its name.
+    fn api<T: DeserializeOwned>(&self, repo: &str, path: &str) -> Result<Answer<T>> {
+        let token = self.token_for(repo)?;
         self.block_on(async {
             let mut ask = self
                 .client
-                .get(format!("https://api.github.com/{path}"))
+                .get(format!("{}/repos/{repo}{path}", self.api))
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
-            if let Some(token) = &self.token {
+            if let Some(token) = &token {
                 ask = ask.bearer_auth(token);
             }
-            let answer = ask.send().await.context("GitHub can't be reached")?;
+            let answer = ask.send().await.map_err(reqwest::Error::without_url).context("GitHub can't be reached")?;
             let status = answer.status().as_u16();
             let number = |key: &str| answer.headers().get(key)?.to_str().ok()?.parse::<u64>().ok();
             let (left, again) = (number("x-ratelimit-remaining"), number("x-ratelimit-reset"));
             match status {
-                200 => Ok(Answer::Found(answer.json().await.with_context(|| format!("GitHub's answer about {path}"))?)),
+                200 => Ok(Answer::Found(
+                    answer.json().await.with_context(|| format!("GitHub's answer about {repo}{path}"))?,
+                )),
                 404 => Ok(Answer::Missing),
                 403 | 429 if left == Some(0) => bail!(used_up(again)),
-                _ => bail!("GitHub answered {status} to {path}"),
+                401 | 403 if token.is_some() => {
+                    Err(self.turned_away(repo, status, answer.headers().contains_key("x-github-sso")).into())
+                }
+                _ => bail!("GitHub answered {status} to a question about {repo}{path}"),
             }
         })
     }
+
+    fn turned_away(&self, repo: &str, status: u16, sso: bool) -> SignIn {
+        let owner = owner(repo);
+        let (which, new) = match self.token {
+            Some(_) => ("the token in GITHUB_TOKEN".to_string(), "Set another one".to_string()),
+            None => (format!("your token for {owner}"), format!("Make a new one: tagalong login {owner}")),
+        };
+        SignIn(match status {
+            401 => format!("GitHub doesn't accept {which} any more. {new}"),
+            _ if sso => {
+                format!("{owner} wants {which} to be authorised for its single sign-on, on GitHub next to the token")
+            }
+            _ => format!("{which} may not read that in {repo}. It needs to read Contents and Attestations. {new}"),
+        })
+    }
+}
+
+fn owner(repo: &str) -> &str {
+    repo.split('/').next().unwrap_or(repo)
 }
 
 /// GitHub counts what comes from one internet connection, for public repositories too.
@@ -161,26 +290,37 @@ pub fn tag_in(address: &str) -> Option<String> {
 
 impl Forge for GitHub {
     fn latest_tag(&self, repo: &str) -> Result<Option<String>> {
-        self.block_on(async {
-            let page = format!("https://github.com/{repo}/releases/latest");
+        if self.is_private(repo) {
+            // the website only shows it to a browser that is signed in
+            return Ok(self.latest(repo)?.map(|r| r.tag_name));
+        }
+        let (status, address) = self.block_on(async {
+            let page = format!("{}/{repo}/releases/latest", self.site);
             let answer = self.client.head(page).send().await.context("GitHub can't be reached")?;
-            match answer.status().as_u16() {
-                200 => Ok(tag_in(answer.url().as_str())),
-                404 => bail!("there is no public repository {repo} on GitHub"),
-                other => bail!("GitHub answered {other}"),
-            }
-        })
-    }
-
-    fn repo(&self, repo: &str) -> Result<Repo> {
-        match self.api(&format!("repos/{repo}"))? {
-            Answer::Found(r) => Ok(r),
-            Answer::Missing => bail!("there is no public repository {repo} on GitHub"),
+            anyhow::Ok((answer.status().as_u16(), answer.url().to_string()))
+        })?;
+        match status {
+            200 => Ok(tag_in(&address)),
+            404 if self.may_be_private(repo) => Ok(self.latest(repo)?.map(|r| r.tag_name)),
+            404 => Err(self.no_such(repo)),
+            other => bail!("GitHub answered {other}"),
         }
     }
 
+    fn repo(&self, repo: &str) -> Result<Repo> {
+        let mut answer = self.api::<Repo>(repo, "")?;
+        if matches!(answer, Answer::Missing) && self.may_be_private(repo) {
+            answer = self.api(repo, "")?;
+        }
+        let Answer::Found(r) = answer else { return Err(self.no_such(repo)) };
+        if r.private {
+            self.private(&r.full_name); // it may have another name now
+        }
+        Ok(r)
+    }
+
     fn latest(&self, repo: &str) -> Result<Option<Release>> {
-        Ok(match self.api(&format!("repos/{repo}/releases/latest"))? {
+        Ok(match self.api(repo, "/releases/latest")? {
             Answer::Found(r) => Some(r),
             Answer::Missing => None,
         })
@@ -206,14 +346,13 @@ impl Forge for GitHub {
             payload: Option<String>,
             signature: Option<String>,
         }
-        let Answer::Found(Ref { object }) = self.api(&format!("repos/{repo}/git/ref/tags/{name}"))? else {
+        let Answer::Found(Ref { object }) = self.api(repo, &format!("/git/ref/tags/{name}"))? else {
             bail!("{repo} has no tag {name}");
         };
         if object.kind != "tag" {
             return Ok(TagRef::Light);
         }
-        let Answer::Found(Signed { verification: v }) = self.api(&format!("repos/{repo}/git/tags/{}", object.sha))?
-        else {
+        let Answer::Found(Signed { verification: v }) = self.api(repo, &format!("/git/tags/{}", object.sha))? else {
             bail!("{repo}'s tag {name} can't be read");
         };
         Ok(TagRef::Annotated(Tag {
@@ -232,7 +371,7 @@ impl Forge for GitHub {
         struct One {
             bundle: Option<Value>,
         }
-        Ok(match self.api::<List>(&format!("repos/{repo}/attestations/sha256:{sha256}?per_page=30"))? {
+        Ok(match self.api::<List>(repo, &format!("/attestations/sha256:{sha256}?per_page=30"))? {
             Answer::Found(list) => list.attestations.into_iter().filter_map(|x| x.bundle).collect(),
             Answer::Missing => Vec::new(),
         })
@@ -240,7 +379,7 @@ impl Forge for GitHub {
 
     fn keys(&self, login: &str) -> Result<String> {
         self.block_on(async {
-            let answer = self.client.get(format!("https://github.com/{login}.gpg")).send().await?;
+            let answer = self.client.get(format!("{}/{login}.gpg", self.site)).send().await?;
             match answer.status().as_u16() {
                 200 => Ok(answer.text().await?),
                 404 => Ok(String::new()), // an organisation has none
@@ -250,11 +389,20 @@ impl Forge for GitHub {
         .with_context(|| format!("the public keys of {login} can't be read from GitHub"))
     }
 
-    fn download(&self, asset: &Asset, to: &mut dyn Write) -> Result<String> {
+    fn download(&self, repo: &str, asset: &Asset, to: &mut dyn Write) -> Result<String> {
+        let ask = if self.is_private(repo) {
+            // sends on to a server for files, which gets an address that works for a few minutes, not the token
+            let ask = self.client.get(format!("{}/repos/{repo}/releases/assets/{}", self.api, asset.id));
+            let token = self.token_for(repo)?.context("no token")?;
+            ask.header("Accept", "application/octet-stream").bearer_auth(token)
+        } else {
+            self.client.get(&asset.browser_download_url)
+        };
         self.block_on(async {
-            let mut answer = self.client.get(&asset.browser_download_url).send().await?.error_for_status()?;
+            let answer = ask.send().await.and_then(reqwest::Response::error_for_status);
+            let mut answer = answer.map_err(reqwest::Error::without_url)?;
             let (mut hash, mut size) = (Sha256::new(), 0);
-            while let Some(part) = answer.chunk().await? {
+            while let Some(part) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
                 size += part.len() as u64;
                 if size > asset.size {
                     bail!("{} is larger than GitHub says", asset.name);

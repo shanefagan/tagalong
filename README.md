@@ -25,6 +25,7 @@ Trust this key for this repository from now on? [y/N]
 | `tagalong look owner/name` | say what its packages would bring, without following or installing anything |
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
+| `tagalong login owner` | keep a token that reads their private repositories (`logout` forgets it) |
 
 It installs nothing itself: your package manager does, asks as usual, and knows the package afterwards.
 
@@ -73,6 +74,30 @@ more rights or gives up limits, you are asked before anything is installed.
 **What it can't tell you** is whether the maintainer is honest, or whether their program is safe. It reads what a package
 says about itself, not what its programs do when they run.
 
+## Private repositories
+
+```
+$ tagalong login shanefagan
+To read shanefagan's private repositories, GitHub wants a token. Make one here:
+
+  https://github.com/settings/personal-access-tokens/new?name=tagalong-shanefagan&…
+
+The form is filled in, so that it can only read. Choose the repositories under "Repository access".
+The token (it isn't shown when you paste it):
+```
+
+After that `add`, `check` and `update` work as with public ones, and with the same checks. The token goes into your
+keyring (or on a system without one into a file only you can read), to GitHub's API, and nowhere else. It isn't used
+for public repositories. A token of this kind is for one owner; do the same for the next one. When it ends, the daily
+check tells you. If you are only a collaborator in somebody's repository, GitHub doesn't offer this kind; one of the
+old kind works too, but may do more than read.
+
+In a script or on a server, `tagalong login owner < file` does it without questions, or set `GITHUB_TOKEN`, which is
+then used for everything.
+
+GitHub's build attestations are only for public repositories, unless you pay for its Enterprise plan, and those aren't
+supported yet. A private repository needs signed tags and immutable releases, or `--allow-unsigned`.
+
 ## For maintainers
 
 Publish your packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in GitHub releases, and
@@ -91,8 +116,8 @@ tagalong add you/project --key 351BB1F42821DB17E8150A8F4E29164D00A85202
 
 - Tags signed with SSH or X.509 aren't supported, only OpenPGP.
 - Image-based systems (Silverblue, Bazzite) aren't supported.
-- No account or token is needed. GitHub does limit how much one internet connection may ask its API in an hour (60
-  questions, for public repositories too). `check` doesn't use it; adding or updating a repository takes about six.
+- No account or token is needed for public repositories. GitHub does limit how much one internet connection may ask
+  its API in an hour (60 questions). `check` doesn't use it for them; adding or updating a repository takes about six.
   If you need more, set `GITHUB_TOKEN`.
 
 MIT licence.
