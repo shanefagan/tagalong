@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
+use crate::brings::{Brings, Finding};
 use crate::github::{Asset, Forge, Release, Repo, TagRef};
 use crate::package::{Family, Meta, System, tag_version, upstream};
 use crate::proof::{self, Level, Signer, TagCheck, Trust};
@@ -28,6 +29,14 @@ pub struct Desk<'a> {
     pub downloads: PathBuf,
     pub fetch_trust: Box<dyn Fn() -> Result<Trust> + 'a>,
     pub trust: OnceCell<Trust>,
+}
+
+/// What a checked package brings, next to what is installed.
+pub struct Look {
+    pub all: Brings,
+    /// Only for an update: what the installed version doesn't have.
+    pub new: Option<Vec<Finding>>,
+    pub script_changed: bool,
 }
 
 /// What `add` found out about a repository's newest release.
@@ -281,6 +290,15 @@ impl Desk<'_> {
             );
         }
         self.only_newer(packages)
+    }
+
+    pub fn look(&self, p: &Checked) -> Result<Look> {
+        let all = Brings::of(&self.system.contents(&p.path)?);
+        let Some(have) = self.system.installed(&p.meta.name)? else {
+            return Ok(Look { all, new: None, script_changed: false });
+        };
+        let old = Brings::of(&self.system.installed_contents(&p.meta.name, &have)?);
+        Ok(Look { new: Some(all.since(&old)), script_changed: all.script_changed(&old), all })
     }
 
     /// Leaves out what is installed already, and refuses to go back.

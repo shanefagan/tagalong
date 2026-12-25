@@ -2,10 +2,11 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::brings::{Contents, tidy, wants_text};
 use crate::github::Asset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,10 @@ pub trait System {
     fn installed(&self, name: &str) -> Result<Option<String>>;
     /// Whether version `a` is newer than `b`, as this package manager sees it.
     fn newer(&self, a: &str, b: &str) -> Result<bool>;
+    /// What is in a package file.
+    fn contents(&self, file: &Path) -> Result<Contents>;
+    /// The same for a package that is installed.
+    fn installed_contents(&self, name: &str, version: &str) -> Result<Contents>;
 }
 
 /// Names and versions come from files, and end up in commands.
@@ -211,7 +216,195 @@ impl System for Family {
             }
         })
     }
+
+    fn contents(&self, file: &Path) -> Result<Contents> {
+        let mut out = Contents { script: self.script(file)?, ..Contents::default() };
+        for (name, mode, caps) in self.list(file)? {
+            let path = tidy(&name);
+            if path.starts_with('.') {
+                continue; // the package's own notes
+            }
+            if wants_text(&path) {
+                out.texts.insert(path.clone(), self.text(file, &name)?);
+            }
+            if !caps.is_empty() {
+                out.caps.insert(path.clone(), caps);
+            }
+            out.files.insert(path, mode);
+        }
+        Ok(out)
+    }
+
+    fn installed_contents(&self, name: &str, version: &str) -> Result<Contents> {
+        let (name, version) = (plain(name)?, plain(version)?);
+        let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+        let (files, script) = match *self {
+            Self::Pacman => {
+                (run(&["pacman", "-Qlq", "--", name])?, read(format!("/var/lib/pacman/local/{name}-{version}/install")))
+            }
+            Self::Deb => {
+                let list = run(&["dpkg-query", "-L", name])?;
+                let arch = run(&["dpkg-query", "-W", "-f", "${Architecture}", name])?.unwrap_or_default();
+                let part = |p: &str| {
+                    let text = read(format!("/var/lib/dpkg/info/{name}.{p}"));
+                    if text.is_empty() { read(format!("/var/lib/dpkg/info/{name}:{arch}.{p}")) } else { text }
+                };
+                (list, DEB_SCRIPTS.iter().map(|p| part(p)).collect())
+            }
+            Self::Rpm => (run(&["rpm", "-ql", name])?, run(&["rpm", "-q", "--scripts", name])?.unwrap_or_default()),
+        };
+        let mut out = Contents { script, ..Contents::default() };
+        for file in files.with_context(|| format!("the files of {name} can't be listed"))?.lines() {
+            let Ok(meta) = std::fs::symlink_metadata(file) else { continue };
+            if meta.is_dir() {
+                continue;
+            }
+            let path = tidy(file);
+            if wants_text(&path) {
+                // a link is empty in the package too
+                let text = if meta.is_symlink() { String::new() } else { read(file.to_string()) };
+                out.texts.insert(path.clone(), text);
+            }
+            out.files.insert(path, std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777);
+        }
+        Ok(out)
+    }
 }
+
+/// Runs `first | second` and returns what comes out.
+fn pipe(first: &mut Command, second: &mut Command) -> Result<Option<String>> {
+    let program = first.get_program().to_owned();
+    let mut one = first
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("{} can't be started", program.display()))?;
+    let from = one.stdout.take().context("no output")?;
+    let out = second.env("LC_ALL", "C").stdin(from).stderr(Stdio::null()).output()?;
+    one.wait()?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+/// `-rwsr-xr-x` as bits.
+fn bits(text: &str) -> u32 {
+    let letters: Vec<char> = text.chars().skip(1).take(9).collect();
+    let mut mode = 0;
+    for (i, c) in letters.iter().enumerate() {
+        let bit = 0o400 >> i;
+        match c {
+            '-' => {}
+            's' | 't' => mode |= bit | (0o4000 >> (i / 3)),
+            'S' | 'T' => mode |= 0o4000 >> (i / 3),
+            _ => mode |= bit,
+        }
+    }
+    mode
+}
+
+/// mtree and tar write unusual characters in a name as `\040`.
+fn unescape(name: &str) -> String {
+    let (mut out, mut rest) = (Vec::new(), name.as_bytes());
+    while let [first, more @ ..] = rest {
+        let code = more.get(..3).and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        if let (b'\\', Some(byte)) = (first, code) {
+            out.push(byte);
+            rest = &more[3..];
+        } else {
+            out.push(*first);
+            rest = more;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl Family {
+    /// Paths as they are in the file, with their permission bits and rights.
+    fn list(self, file: &Path) -> Result<Vec<(String, u32, String)>> {
+        let path = file.as_os_str();
+        let failed = || format!("the files in {} can't be listed", file.display());
+        Ok(match self {
+            Self::Pacman => {
+                let from = format!("@{}", file.display());
+                let argv = ["bsdtar", "-cf", "-", "--format=mtree", "--options=!all,mode,type", &from];
+                let out = run(&argv)?.with_context(failed)?;
+                let word = |l: &str, key: &str| l.split(' ').find_map(|w| w.strip_prefix(key).map(str::to_string));
+                out.lines()
+                    .filter(|l| l.starts_with("./") && !l.ends_with("type=dir"))
+                    .filter_map(|l| {
+                        let mode = u32::from_str_radix(&word(l, "mode=")?, 8).ok()?;
+                        Some((unescape(l.split(' ').next()?), mode, String::new()))
+                    })
+                    .collect()
+            }
+            Self::Deb => {
+                let out = run(&["dpkg-deb".as_ref(), "-c".as_ref(), path])?.with_context(failed)?;
+                let line = |l: &str| {
+                    // -rw-r--r-- root/root 506 2026-12-22 00:00 ./etc/default/x -> target
+                    let mut rest = l;
+                    for _ in 0..5 {
+                        rest = rest.trim_start().split_once(' ')?.1;
+                    }
+                    let name = rest.trim_start().split(" -> ").next()?;
+                    (!l.starts_with('d')).then(|| (unescape(name), bits(l), String::new()))
+                };
+                out.lines().filter_map(line).collect()
+            }
+            Self::Rpm => {
+                let ask = "[%{FILEMODES:octal} %{FILECAPS} /%{FILENAMES}\\n]";
+                let argv: [&OsStr; 6] =
+                    ["rpm".as_ref(), "-qp".as_ref(), "--nosignature".as_ref(), "--qf".as_ref(), ask.as_ref(), path];
+                let out = run(&argv)?.with_context(failed)?;
+                let line = |l: &str| {
+                    let (mode, rest) = l.split_once(' ')?;
+                    let (caps, name) = rest.split_once(" //")?;
+                    let mode = u32::from_str_radix(mode, 8).ok()?;
+                    let caps = if caps == "(none)" { "" } else { caps };
+                    (mode & 0o170_000 != 0o040_000).then(|| (name.to_string(), mode & 0o7777, caps.to_string()))
+                };
+                out.lines().filter_map(line).collect()
+            }
+        })
+    }
+
+    /// The text of one file in a package.
+    fn text(self, file: &Path, name: &str) -> Result<String> {
+        let out = match self {
+            Self::Pacman => run(&["bsdtar".as_ref(), "-xOf".as_ref(), file.as_os_str(), name.as_ref()])?,
+            Self::Deb => pipe(
+                Command::new("dpkg-deb").arg("--fsys-tarfile").arg(file),
+                Command::new("tar").args(["-xO", "--", name]),
+            )?,
+            Self::Rpm => pipe(
+                Command::new("rpm2archive").arg("-n").stdin(std::fs::File::open(file)?),
+                Command::new("tar").args(["-xO", "--"]).arg(format!("./{name}")),
+            )?,
+        };
+        out.with_context(|| format!("{name} in {} can't be read", file.display()))
+    }
+
+    fn script(self, file: &Path) -> Result<String> {
+        Ok(match self {
+            Self::Pacman => {
+                run(&["bsdtar".as_ref(), "-xOf".as_ref(), file.as_os_str(), ".INSTALL".as_ref()])?.unwrap_or_default()
+            }
+            Self::Deb => {
+                let mut all = String::new();
+                for part in DEB_SCRIPTS {
+                    let argv: [&OsStr; 4] = ["dpkg-deb".as_ref(), "-I".as_ref(), file.as_os_str(), part.as_ref()];
+                    all += &run(&argv)?.unwrap_or_default();
+                }
+                all
+            }
+            Self::Rpm => {
+                let argv: [&OsStr; 5] =
+                    ["rpm".as_ref(), "-qp".as_ref(), "--nosignature".as_ref(), "--scripts".as_ref(), file.as_os_str()];
+                run(&argv)?.context("its scripts can't be read")?
+            }
+        })
+    }
+}
+
+const DEB_SCRIPTS: [&str; 5] = ["preinst", "postinst", "prerm", "postrm", "config"];
 
 /// The version in a tag: `v0.40.1`, `release-1.2`, `chimp-0.10.2`.
 pub fn tag_version(tag: &str) -> &str {
