@@ -36,20 +36,23 @@ notification. Without just, `cargo install --path . --locked`.
 
 ## What is checked
 
-1. The file is the one that was uploaded: its SHA-256, and the release's `SHA256SUMS` if there is one.
-2. GitHub signed a statement that links the file to one exact tag (an
-   [immutable release](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)),
-   or also to the commit and the workflow it was built from
-   ([build attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)).
-3. The maintainer's OpenPGP key signed that tag. It is the key you accepted when you added the repository.
+Every file is compared with its SHA-256, from GitHub and from the release's `SHA256SUMS` if there is one. Then it needs
+one of these, best first. The key is the one you accepted when you added the repository.
 
-So somebody who takes over the GitHub account can't give you an update: they don't have the key.
+| `tagalong` says | |
+|---|---|
+| signed with this key | the maintainer's OpenPGP key signed the file, or the release's list of checksums |
+| built from a commit signed with this key | the key signed the tag, and GitHub signed which commit and workflow the file was [built from](https://docs.github.com/en/actions/concepts/security/artifact-attestations) |
+| released under a tag signed with this key | the key signed the tag, and GitHub signed that the file belongs to it (an [immutable release](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)) |
+
+Somebody who takes over the GitHub account can't give you an update with the first two: they don't have the key. The
+third one is weaker. They could put a file of their own under a newer signed tag that has no immutable release yet.
 
 After that it is strict. It refuses a release that is signed with another key or not at all, that can be checked
 less well than the one before, or that is older than what you have, and a repository that only has the name of the
 one you followed. Root copies each file and compares it again before the package manager gets it.
 
-A project without signed tags is refused, unless you add it with `--allow-unsigned`.
+A project that signs nothing is refused, unless you add it with `--allow-unsigned`. When it starts to sign, add it again.
 
 ## What a package brings
 
@@ -96,15 +99,24 @@ In a script or on a server, `tagalong login owner < file` does it without questi
 then used for everything.
 
 GitHub's build attestations are only for public repositories, unless you pay for its Enterprise plan, and those aren't
-supported yet. A private repository needs signed tags and immutable releases, or `--allow-unsigned`.
+supported yet. A private repository needs a signed `SHA256SUMS`, or signed tags and immutable releases.
 
 ## For maintainers
 
-Publish your packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in GitHub releases, and
+Publish your packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in GitHub releases, with your public key in your GitHub account.
 
-- sign your tags: `git tag -s v1.2.3`, with your public key in your GitHub account
-- turn on *immutable releases* in the repository's settings
-- better still, add `actions/attest-build-provenance` to the workflow that builds the packages
+If you build them yourself, sign the list of their checksums and upload both files with them:
+
+```
+sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS
+gpg --armor --detach-sign SHA256SUMS
+```
+
+If GitHub builds them, sign your tags (`git tag -s v1.2.3`) and add `actions/attest-build-provenance` to the workflow
+that builds the packages. Don't give the workflow your key to sign with: whoever gets into the account would have it too.
+
+Either way, turn on *immutable releases* in the repository's settings. Nothing can be added to one afterwards, so upload
+everything to a draft and publish that.
 
 Then put your key's fingerprint into your README, where it can be compared:
 
@@ -114,7 +126,7 @@ tagalong add you/project --key 351BB1F42821DB17E8150A8F4E29164D00A85202
 
 ## Limits for now
 
-- Tags signed with SSH or X.509 aren't supported, only OpenPGP.
+- Only OpenPGP signatures count, not those made with SSH, X.509, minisign or cosign.
 - Image-based systems (Silverblue, Bazzite) aren't supported.
 - No account or token is needed for public repositories. GitHub does limit how much one internet connection may ask
   its API in an hour (60 questions). `check` doesn't use it for them; adding or updating a repository takes about six.

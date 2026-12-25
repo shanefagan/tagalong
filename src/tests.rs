@@ -14,7 +14,7 @@ use crate::brings::{Brings, Contents};
 use crate::follow::{Checked, Desk, repo_name};
 use crate::github::{Asset, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
-use crate::proof::{Level, TagCheck, Trust, check_tag, tidy_fingerprint};
+use crate::proof::{Level, TagCheck, Trust, check_tag, tidy_fingerprint, who_signed_file};
 use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store};
 
@@ -209,7 +209,7 @@ fn another_file_than_the_one_that_was_uploaded() {
     assert!(why(offer(&forge)).contains("statement about blocker-core"));
     // or there is no statement about the new one at all
     forge.attestations.clear();
-    assert!(offer(&forge).unwrap().unsigned.contains("nothing that links the files"));
+    assert!(offer(&forge).unwrap().unsigned.contains("nothing that is signed links the files"));
     let err = why(update(&forge, &followed(&forge, Level::Release), "0.40.0-1"));
     assert!(err.contains("not signed, only a checksum") && err.contains("Before, it was"), "{err}");
 }
@@ -808,7 +808,9 @@ fn a_private_repository_needs_the_same_proof() {
     assert!(level == Level::Release && signed, "the statement about the release never has such an entry");
     forge.attestations.remove(0); // only the build is left
     let (level, signed, unsigned) = kinds(&forge).unwrap();
-    assert!(level == Level::Checksum && !signed && unsigned.contains("(immutable releases do that)"));
+    assert!(
+        level == Level::Checksum && !signed && unsigned.contains("(a signed SHA256SUMS or immutable releases do that)")
+    );
     forge.repo.private = false;
     assert!(why(offer(&forge)).contains("doesn't check out"), "a public one always has it");
 }
@@ -895,4 +897,153 @@ fn what_a_token_looks_like() {
     let form = crate::secret::form("an-owner-with-a-name-as-long-as-possible");
     assert!(form.contains("?name=tagalong-an-owner-with-a-name-as-long-as&"), "at most 40 letters: {form}");
     assert!(form.ends_with("&contents=read&attestations=read"));
+}
+
+// ---- files that the maintainer's key vouches for itself ----
+
+/// Whoever has the GitHub account can put other files under a signed tag that has no release (any more), and
+/// GitHub then signs that they belong together. They can't sign a newer tag.
+#[test]
+fn an_old_signed_tag_with_a_new_file() {
+    let mut forge = fake(CHIMP);
+    let f = followed(&forge, Level::Release);
+    forge.release.assets[0].name = "chimp-99.0-1-any.pkg.tar.zst".into(); // what the package says about itself
+    for have in ["0.10.2-1", "0.11.0-1"] {
+        let err = why(update(&forge, &f, have));
+        assert!(err.contains("v0.10.2 isn't newer than the"), "{err}");
+    }
+}
+
+const MAKER: &str = "10FD05EEDD201B82EFC0CC61C0D5DC1C2E3768F0";
+const MAKERS_KEY: &str = include_str!("../tests/data/signed/key.asc");
+const LIST: &str = include_str!("../tests/data/signed/SHA256SUMS");
+const LIST_SIGNED: &str = include_str!("../tests/data/signed/SHA256SUMS.asc");
+const LIST_INSIDE: &str = include_str!("../tests/data/signed/clear.asc");
+
+/// chimp without signed tags and without anything from GitHub, but with these files next to it.
+fn plain_release(files: &[(&str, &str)]) -> Fake {
+    let mut forge = fake(CHIMP);
+    forge.tag = TagRef::Light;
+    forge.attestations.clear();
+    forge.keys = MAKERS_KEY.into();
+    for (name, text) in files {
+        let url = String::new();
+        forge.release.assets.push(Asset {
+            id: 0,
+            name: (*name).into(),
+            size: 9,
+            digest: None,
+            browser_download_url: url,
+        });
+        forge.sent.insert(format!("text of {name}"), (*text).into());
+    }
+    forge
+}
+
+fn by_maker(forge: &Fake) -> Followed {
+    Followed { key: Some(MAKER.into()), ..followed(forge, Level::Signed) }
+}
+
+fn update_by_maker(forge: &Fake) -> Result<Vec<Checked>> {
+    with(forge, &arch([("chimp", "0.10.0-1")]), |d| d.update(&by_maker(forge), MAKERS_KEY))
+}
+
+#[test]
+fn a_signed_list_of_checksums_is_enough() {
+    let detached = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
+    let inside = plain_release(&[("SHA256SUMS.asc", LIST_INSIDE)]);
+    let both = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_INSIDE)]);
+    let another_name = plain_release(&[("x_1.0_checksums.txt", LIST), ("x_1.0_checksums.txt.asc", LIST_SIGNED)]);
+    let more =
+        plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.sig", "from cosign"), ("SHA256SUMS.asc", LIST_SIGNED)]);
+    for forge in [detached, inside, both, another_name, more] {
+        let o = offer(&forge).unwrap();
+        assert_eq!((o.level(), o.unsigned.as_str()), (Level::Signed, ""));
+        let signer = o.signer.unwrap();
+        assert_eq!(
+            (signer.fingerprint.as_str(), signer.name.as_str()),
+            (MAKER, "Tests of tagalong <tests@example.org>")
+        );
+        forge.asked.borrow_mut().clear();
+        assert_eq!(update_by_maker(&forge).unwrap()[0].level, Level::Signed);
+        assert!(!forge.asked.borrow().contains(&"keys"));
+    }
+    let binary = include_bytes!("../tests/data/signed/SHA256SUMS.sig");
+    let by = who_signed_file(LIST.as_bytes(), binary, MAKERS_KEY).unwrap().unwrap();
+    assert_eq!(by.fingerprint, MAKER);
+}
+
+#[test]
+fn a_file_with_its_own_signature() {
+    let signature = include_str!("../tests/data/signed/package.asc");
+    let name = "chimp-0.10.2-1-any.pkg.tar.zst";
+    let mut forge = plain_release(&[(&format!("{name}.sig"), signature)]);
+    forge.sent.insert(format!("text of {name}"), "the package".into());
+    assert_eq!(offer(&forge).unwrap().level(), Level::Signed);
+    assert_eq!(update_by_maker(&forge).unwrap().len(), 1);
+    forge.sent.insert(format!("text of {name}"), "another package".into());
+    assert_eq!(offer(&forge).unwrap().level(), Level::Checksum);
+    assert!(why(update_by_maker(&forge)).contains("the releases before were signed"));
+}
+
+#[test]
+fn a_list_whose_signature_doesnt_count() {
+    let says = |forge: &Fake, reason: &str| {
+        let o = offer(forge).unwrap();
+        assert!(o.signer.is_none() && o.level() == Level::Checksum);
+        assert!(o.unsigned.contains(reason), "{reason}: {}", o.unsigned);
+        assert!(why(update_by_maker(forge)).contains("the releases before were signed with 10FD"));
+    };
+    let changed = LIST.replace("  chimp", " *chimp");
+    says(&plain_release(&[("SHA256SUMS", &changed), ("SHA256SUMS.asc", LIST_SIGNED)]), "a key that isn't in the");
+    let changed = LIST_INSIDE.replace("other.deb", "another.deb");
+    says(&plain_release(&[("SHA256SUMS.asc", &changed)]), "a key that isn't in the maintainer's GitHub account");
+    says(&plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", "nonsense")]), "SHA256SUMS.asc doesn't count");
+    // The maker's key signed this, but as a commit with somebody else's message.
+    let (text, signature) =
+        (include_str!("../tests/data/signed/commit"), include_str!("../tests/data/signed/commit.asc"));
+    assert!(who_signed_file(text.as_bytes(), signature.as_bytes(), MAKERS_KEY).unwrap().is_some());
+    says(&plain_release(&[("SHA256SUMS", text), ("SHA256SUMS.asc", signature)]), "something other than checksums");
+    // The signed list is about other files.
+    let mut forge = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
+    forge.release.assets[0].name = "chimp-0.10.3-1-any.pkg.tar.zst".into();
+    says(&forge, "only a name for a commit");
+    // And of course the file has to be the one in the list.
+    let mut forge = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
+    forge.release.assets[0].digest = Some(format!("sha256:{}", "1".repeat(64)));
+    assert!(why(offer(&forge)).contains("doesn't match the release's SHA256SUMS"));
+}
+
+#[test]
+fn only_the_key_you_trust_counts_for_a_list() {
+    let mut forge = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
+    let with_key =
+        |forge: &Fake, key: &str| with(forge, &Arch::default(), |d| d.offer("a/b", None, Some(key), &[])).unwrap();
+    assert_eq!(with_key(&forge, MAKER).level(), Level::Signed);
+    let other = with_key(&forge, KEY);
+    assert!(
+        other.signer.is_none() && other.unsigned.contains("SHA256SUMS.asc is by another key (10FD"),
+        "{}",
+        other.unsigned
+    );
+    // A list that somebody else signed takes nothing from a tag that is signed as before.
+    let real = fake(CHIMP);
+    (forge.tag, forge.attestations) = (real.tag, real.attestations);
+    let f = followed(&forge, Level::Release);
+    assert_eq!(update(&forge, &f, "0.10.0-1").unwrap()[0].level, Level::Release);
+    // The other way round, the maker's list is enough, whoever signed the tag.
+    assert_eq!(update_by_maker(&forge).unwrap()[0].level, Level::Signed);
+    // One followed without a signature stays that way.
+    let free = Followed { key: None, ..followed(&forge, Level::Checksum) };
+    assert_eq!(update(&forge, &free, "0.10.0-1").unwrap()[0].level, Level::Checksum);
+}
+
+#[test]
+fn the_two_best_proofs_are_as_good_as_each_other() {
+    use Level::*;
+    assert!(!Build.is_less_than(Signed) && !Signed.is_less_than(Build) && !Signed.is_less_than(Signed));
+    assert!(Release.is_less_than(Build) && Release.is_less_than(Signed) && Checksum.is_less_than(Release));
+    let both = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
+    let f = Followed { proof: Build, ..by_maker(&both) };
+    assert!(with(&both, &arch([("chimp", "0.10.0-1")]), |d| d.update(&f, MAKERS_KEY)).is_ok());
 }

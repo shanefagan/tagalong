@@ -1,4 +1,8 @@
-//! Who is behind a file. The chain, from the file back to a person:
+//! Who is behind a file.
+//!
+//! The short way: the maintainer's OpenPGP key signed the file, or a list of checksums with the file in it.
+//!
+//! The long one, from the file back to a person:
 //!
 //! 1. A statement signed by GitHub names the file's SHA-256, and either the tag it was released under
 //!    (`Release`) or also the commit and the workflow it was built from (`Build`).
@@ -6,12 +10,13 @@
 //!    show another one.
 //! 3. The maintainer's OpenPGP key signed that text, which names the tag and the commit.
 //!
-//! Someone who takes over the GitHub account can do 1, but not 3.
+//! Someone who takes over the GitHub account can do 1, but not 3. For `Release` that leaves a gap: they can put
+//! their file under a signed tag that has no immutable release yet. `Build` and `Signed` don't have it.
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
-use pgp::types::KeyDetails;
+use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::types::{KeyDetails, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -34,6 +39,8 @@ pub enum Level {
     Release,
     /// It was built from the commit under a tag that the pinned key signed.
     Build,
+    /// The pinned key signed the file itself, or its checksum.
+    Signed,
 }
 
 impl Level {
@@ -42,7 +49,13 @@ impl Level {
             Level::Checksum => "not signed, only a checksum",
             Level::Release => "released under a tag signed with this key",
             Level::Build => "built from a commit signed with this key",
+            Level::Signed => "signed with this key",
         }
+    }
+
+    /// Whether this proves less. The two best ones are as good as each other.
+    pub fn is_less_than(self, other: Level) -> bool {
+        self < other && !(self == Level::Build && other == Level::Signed)
     }
 }
 
@@ -106,9 +119,40 @@ pub fn tidy_fingerprint(text: &str) -> Result<String> {
     Ok(hex)
 }
 
-/// Whether one of the keys signed the text. Subkeys count for their key, if it vouches for them.
-fn who_signed(text: &str, signature: &str, keys: &str) -> Result<Option<Signer>> {
-    let (signature, _) = DetachedSignature::from_string(signature).context("the tag's signature can't be read")?;
+trait Signed {
+    fn by(&self, key: &impl VerifyingKey) -> bool;
+}
+
+impl Signed for CleartextSignedMessage {
+    fn by(&self, key: &impl VerifyingKey) -> bool {
+        self.verify(key).is_ok()
+    }
+}
+
+/// Something, and the signature that belongs to it.
+struct Beside<'a>(&'a [u8], DetachedSignature);
+
+impl Signed for Beside<'_> {
+    fn by(&self, key: &impl VerifyingKey) -> bool {
+        self.1.verify(key, self.0).is_ok()
+    }
+}
+
+/// Who signed a file, from the signature next to it (`gpg --detach-sign`, with or without `--armor`).
+pub fn who_signed_file(data: &[u8], signature: &[u8], keys: &str) -> Result<Option<Signer>> {
+    let (signature, _) = DetachedSignature::from_reader_single(signature).context("it isn't an OpenPGP signature")?;
+    who_signed(&Beside(data, signature), keys)
+}
+
+/// The text inside of `gpg --clearsign`, and who signed it.
+pub fn who_signed_text(text: &str, keys: &str) -> Result<(String, Option<Signer>)> {
+    let (message, _) = CleartextSignedMessage::from_string(text).context("it isn't an OpenPGP signature")?;
+    let by = who_signed(&message, keys)?;
+    Ok((message.signed_text(), by))
+}
+
+/// Which of the keys signed it. Subkeys count for their key, if it vouches for them.
+fn who_signed(signed: &impl Signed, keys: &str) -> Result<Option<Signer>> {
     // An account without keys has a block with only a note in it.
     let Ok((keys, _)) = SignedPublicKey::from_armor_many(keys.as_bytes()) else { return Ok(None) };
     for key in keys {
@@ -116,14 +160,15 @@ fn who_signed(text: &str, signature: &str, keys: &str) -> Result<Option<Signer>>
         if key.verify_bindings().is_err() {
             continue;
         }
-        let by_subkey = key.public_subkeys.iter().any(|sub| {
-            sub.signatures.iter().any(|s| s.key_flags().sign()) && signature.verify(&sub.key, text.as_bytes()).is_ok()
-        });
-        if !by_subkey && signature.verify(&key.primary_key, text.as_bytes()).is_err() {
+        let by_subkey = key
+            .public_subkeys
+            .iter()
+            .any(|sub| sub.signatures.iter().any(|s| s.key_flags().sign()) && signed.by(&sub.key));
+        if !by_subkey && !signed.by(&key.primary_key) {
             continue;
         }
         let id = fingerprint(&key.primary_key);
-        ensure!(key.details.revocation_signatures.is_empty(), "the tag is signed with key {id}, which was revoked");
+        ensure!(key.details.revocation_signatures.is_empty(), "it is signed with key {id}, which was revoked");
         let name = key.details.users.first().map(|u| String::from_utf8_lossy(u.id.id()).into_owned());
         return Ok(Some(Signer {
             fingerprint: id,
@@ -152,7 +197,10 @@ pub fn check_tag(name: &str, tag: &TagRef, keys: &str, pinned: Option<&str>) -> 
     hash.update(format!("tag {}\0{object}", object.len()));
     ensure!(hex::encode(hash.finalize()) == tag.sha, "the tag {name} isn't what its ID says");
 
-    let Some(by) = who_signed(&tag.text, &tag.signature, keys)? else {
+    let (signature, _) = DetachedSignature::from_string(&tag.signature)
+        .with_context(|| format!("the signature of the tag {name} can't be read"))?;
+    let by = who_signed(&Beside(tag.text.as_bytes(), signature), keys).with_context(|| format!("the tag {name}"))?;
+    let Some(by) = by else {
         match pinned {
             Some(key) => bail!("the tag {name} isn't signed with the key you trust for this repository ({key})"),
             None => {
