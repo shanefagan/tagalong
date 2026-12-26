@@ -11,10 +11,12 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::brings::{Brings, Contents};
+use crate::commands::Session;
 use crate::follow::{Ask, Checked, Desk, repo_name};
 use crate::github::{Asset, Building, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
+use crate::keys::{is_in, key_in, renewed, revoked, tidy_fingerprint, who_signed_file};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
-use crate::proof::{Level, TagCheck, Trust, check_tag, key_in, tidy_fingerprint, who_signed_file};
+use crate::proof::{Level, TagCheck, Trust, check_tag};
 use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store};
 
@@ -39,6 +41,8 @@ struct Fake {
     tag: TagRef,
     attestations: Vec<Value>,
     keys: String,
+    /// What the public server for keys has.
+    published: Option<String>,
     /// What a download turns out to be, if not what GitHub says.
     sent: HashMap<String, String>,
     asked: RefCell<Vec<&'static str>>,
@@ -62,6 +66,7 @@ fn fake(json: &str) -> Fake {
         tag,
         attestations: d["attestations"].as_array().unwrap().clone(),
         keys: KEYS.into(),
+        published: None,
         sent: HashMap::new(),
         asked: RefCell::default(),
         building: RefCell::default(),
@@ -101,6 +106,9 @@ impl Forge for Fake {
     fn keys(&self, _: &str, _: &str) -> Result<String> {
         self.asked.borrow_mut().push("keys");
         Ok(self.keys.clone())
+    }
+    fn key_server(&self, _: &str) -> Result<Option<String>> {
+        Ok(self.published.clone())
     }
     fn download(&self, _: &str, asset: &Asset, to: &mut dyn Write) -> Result<String> {
         if let Some(text) = self.sent.get(&format!("text of {}", asset.name)) {
@@ -146,17 +154,21 @@ impl System for Arch {
     }
 }
 
-fn with<T>(forge: &dyn Forge, system: &Arch, then: impl FnOnce(&Desk) -> T) -> T {
-    let dir = tempfile::tempdir().unwrap();
-    then(&Desk {
+fn desk<'a>(forge: &'a dyn Forge, system: &'a Arch, downloads: &Path) -> Desk<'a> {
+    Desk {
         forge,
         family: Family::Pacman,
         system,
         machine: "x86_64",
-        downloads: dir.path().into(),
+        downloads: downloads.into(),
         fetch_trust: Box::new(trust),
         trust: OnceCell::new(),
-    })
+    }
+}
+
+fn with<T>(forge: &dyn Forge, system: &Arch, then: impl FnOnce(&Desk) -> T) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    then(&desk(forge, system, dir.path()))
 }
 
 fn offer(forge: &Fake) -> Result<crate::follow::Offer> {
@@ -172,6 +184,7 @@ fn followed(forge: &Fake, proof: Level) -> Followed {
         packages: vec![package],
         key: Some(KEY.into()),
         signed_by: None,
+        account: None,
         proof,
     }
 }
@@ -391,6 +404,11 @@ fn a_release_without_a_package_for_this_system() {
 
 #[test]
 fn files_for_other_systems_and_debugging_are_left_out() {
+    let boxes =
+        ["box64-1-1-aarch64.pkg.tar.zst", "box64-1-1-x86_64.pkg.tar.zst", "box64-1-1-any.pkg.tar.zst"].map(asset);
+    let chosen = |machine| Family::Pacman.choose(&boxes, machine).iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    assert_eq!(chosen("x86_64"), [boxes[1].name.clone(), boxes[2].name.clone()]);
+    assert_eq!(chosen("aarch64"), [boxes[0].name.clone(), boxes[2].name.clone()]);
     let names = [
         "bpfrag-0.19.4-1.fc45.src.rpm",
         "bpfrag-0.19.4-1.fc45.x86_64.rpm",
@@ -439,7 +457,12 @@ fn small_words() {
         (tag_version("v0.40.1"), tag_version("release-1.2"), tag_version("nightly")),
         ("0.40.1", "1.2", "nightly")
     );
+    let tags = ["box64-0.3", "x86/v2.0-rc.1", "V3", "release1.2", "app2-v1.2.3"].map(tag_version);
+    assert_eq!(tags, ["0.3", "2.0-rc.1", "3", "1.2", "1.2.3"]);
     assert_eq!((upstream("1:0.40.1-1"), upstream("0.19.2.r265.gc85e9c8-1")), ("0.40.1", "0.19.2.r265.gc85e9c8"));
+    assert_eq!(repo_name("https://GitHub.com/a/b").unwrap(), "github.com/a/b");
+    assert_eq!(repo_name("https://git.example.org/a/@b").ok(), None);
+    assert_eq!(repo_name("https://github.com@example.org/a/b").unwrap(), "example.org/a/b");
     assert_eq!(repo_name("https://github.com/shanefagan/chimp/releases").unwrap(), "github.com/shanefagan/chimp");
     for (address, name) in [
         ("https://user@github.com/shanefagan/blocker.git", "github.com/shanefagan/blocker"),
@@ -507,6 +530,27 @@ fn what_blocker_says_about_an_app() {
     assert!(words(wants, false).unwrap().starts_with("⚠ X's sandbox in Blocker:\n  2.0 wants more than you accepted"));
 }
 
+#[test]
+fn a_package_cant_look_harmless_in_a_roundabout_way() {
+    let service = |text: &str| words(&holding(&[("usr/lib/systemd/system/x.service", text)]))[0].clone();
+    let root = |text: &str| assert!(service(text).0 && service(text).1.contains("runs as root"), "{:?}", service(text));
+    root("[Service]\nExecStart=/x\n[X-Note]\nUser=nobody\n");
+    root("[Service]\nExecStart=/x\nUser=\\\n  root\n");
+    root("[Service]\nUser=nobody\nExecStart=/x\n# a note \\\nUser=\n");
+    assert!(!service("[Unit]\nUser=root\n[Service]\nExecStart=/x \\\n --y\nUser=x\n").0);
+
+    let policy = |text: &str| words(&holding(&[("usr/share/polkit-1/actions/x.policy", text)])).len();
+    assert_eq!(policy("<action\n vendor-id=\"a\" id = \'org.x\'><allow_active >yes</allow_active></action>"), 1);
+    assert_eq!(policy("<action id=\"org.x\"><allow_any>&#121;es</allow_any></action>"), 1);
+    assert_eq!(policy("<!-- <action id=\"org.x\"><allow_any>yes</allow_any></action> --><actions id=\"a\">"), 0);
+    assert_eq!(policy("<action id=\"org.x\"><allow_any>no</allow_any><allow_anything>yes</allow_anything>"), 0);
+
+    let files = |text: &str| words(&holding(&[("usr/lib/tmpfiles.d/x.conf", text)]));
+    assert!(files("d /run/x 0755\n# f /etc/x\nZ /var/lib/x\n").is_empty());
+    let found = files("f+ /etc/sudoers.d/x 0440 - - - x\nw /run/../etc/y\n");
+    assert!(found.len() == 2 && found[0].0 && found[0].1.contains("/etc/sudoers.d/x as root"), "{found:?}");
+}
+
 // --- keeping ------------------------------------------------------------------
 #[test]
 fn what_is_followed_survives() {
@@ -569,7 +613,7 @@ fn real_packages() {
         };
         let all = Brings::of(&family.contents(&file).unwrap());
         println!("== {name}");
-        crate::show_all(&all);
+        crate::commands::show_all(&all);
         let meta = family.read(&file).unwrap();
         if let Ok(Some(have)) = family.installed(&meta.name) {
             let old = Brings::of(&family.installed_contents(&meta.name, &have).unwrap());
@@ -642,6 +686,15 @@ fn places_that_act_by_themselves_are_named() {
         ("usr/share/libalpm/hooks/x.hook", true, "whenever packages are installed"),
         ("etc/apt/sources.list.d/x.list", true, "another source of packages"),
         ("etc/pam.d/x", true, "logs in"),
+        ("etc/ssh/sshd_config.d/x.conf", true, "log in from outside"),
+        ("etc/logrotate.d/x", true, "on a schedule"),
+        ("usr/lib/kernel/install.d/x.install", true, "when a kernel is installed"),
+        ("usr/lib/python3.14/site-packages/x.pth", true, "whenever a program in Python starts"),
+        ("usr/lib/systemd/system-preset/90-x.preset", true, "which services start"),
+        ("etc/environment", true, "environment of every program"),
+        ("usr/lib/environment.d/x.conf", false, "when your session starts"),
+        ("usr/lib/systemd/system/service.d/x.conf", true, "changes every service"),
+        ("etc/systemd/system/ssh.socket.d/x.conf", true, "changes the service ssh.socket"),
         ("usr/lib/security/pam_x.so", true, "logs in"),
         ("etc/ld.so.preload", true, "libraries"),
         ("usr/share/blocker/policy.d/x.yaml", true, "what Blocker lets other apps do"),
@@ -1167,8 +1220,12 @@ fn a_key_you_trust_already_needs_nothing_from_github() {
         .unwrap();
     assert_eq!(store.trusted("github.com/jo"), [("github.com/Jo/one", KEY)]);
     assert!(store.trusted("github.com/j").is_empty());
-    assert_eq!(crate::known_keys(&store, "github.com/JO/new"), [KEYS.to_string()]);
-    assert!(crate::known_keys(&store, "github.com/else/new").is_empty(), "its key isn't there");
+    let known = |repo: &str| {
+        let store = Store::at(dir.path().into()).unwrap();
+        Session { desk: desk(&forge, &Arch::default(), dir.path()), store }.known_keys(repo)
+    };
+    assert_eq!(known("github.com/JO/new").iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), [KEY]);
+    assert!(known("github.com/else/new").is_empty(), "its key isn't there");
 
     // The key is known: the account isn't asked, which may not even have it any more.
     let known = [MAKERS_KEY.to_string(), KEYS.to_string()];
@@ -1257,7 +1314,7 @@ fn elsewhere(gitlab: bool, package: &'static str) -> (Net, crate::forges::Forges
         }
     });
     let host = server.address.trim_start_matches("http://").to_string();
-    (server, crate::forges::Forges::at(internet(Some("mine")).1, "http"), host)
+    (server, crate::forges::Forges::at(internet(Some("mine")).1, "http", &host), host)
 }
 
 #[test]
@@ -1506,4 +1563,285 @@ fn nothing_is_signed_that_isnt_from_the_tag() {
     let elsewhere = shop.bench(|_| Level::Build).sign("gitlab.com/me/x", "v1.0", &shop.path("work"));
     assert!(why(elsewhere).contains("only releases on GitHub"));
     assert_eq!(shop.draft(), before);
+}
+
+// ---- keys that change ----
+
+/// A maintainer's key through the years. tests/data/keys/make says what happened to it when.
+mod life {
+    macro_rules! file {
+        ($name:literal) => {
+            include_bytes!(concat!("../tests/data/keys/", $name))
+        };
+    }
+    pub const FILE: &[u8] = file!("file");
+    pub const BY_KEY: &[u8] = file!("by-key.sig");
+    pub const BY_PART: &[u8] = file!("by-subkey.sig");
+    pub const BY_NEW_PART: &[u8] = file!("by-new-subkey.sig");
+    pub const BY_REVOKED_PART: &[u8] = file!("by-revoked-subkey.sig");
+    pub const AFTER_A_YEAR: &[u8] = file!("after-a-year.sig");
+    pub const AFTER_THAT: &[u8] = file!("after-that.sig");
+    pub const SHA1: &[u8] = file!("sha1.sig");
+    pub const SHA256: &[u8] = file!("sha256.sig");
+
+    pub const FIRST: &str = include_str!("../tests/data/keys/first.asc");
+    pub const RENEWED: &str = include_str!("../tests/data/keys/renewed.asc");
+    pub const STOLEN: &str = include_str!("../tests/data/keys/stolen.asc");
+    pub const REPLACED: &str = include_str!("../tests/data/keys/replaced.asc");
+    pub const UNSAID: &str = include_str!("../tests/data/keys/unsaid.asc");
+    pub const SIGNED: &str = include_str!("../tests/data/keys/signed-by-a-friend.asc");
+    pub const FRIEND: &str = include_str!("../tests/data/keys/friend.asc");
+    pub const ID: &str = include_str!("../tests/data/keys/fingerprint");
+}
+
+fn signed(signature: &[u8], keys: &str) -> Result<bool> {
+    let by = who_signed_file(life::FILE, signature, keys)?;
+    assert!(by.iter().all(|by| by.fingerprint == life::ID.trim()));
+    Ok(by.is_some())
+}
+
+#[test]
+fn a_key_that_was_revoked() {
+    for (key, reason) in [(life::STOLEN, "somebody else may have it"), (life::UNSAID, "without a reason")] {
+        for signature in [life::BY_KEY, life::BY_PART, life::AFTER_THAT] {
+            let said = why(signed(signature, key));
+            assert!(said.contains(&format!("which was revoked on 2026-08-01: {reason}")), "{said}");
+        }
+    }
+    // What its owner signed before they took another one is still theirs
+    assert!(signed(life::BY_KEY, life::REPLACED).unwrap() && signed(life::BY_PART, life::REPLACED).unwrap());
+    assert!(why(signed(life::AFTER_THAT, life::REPLACED)).contains("it was replaced by another one"));
+}
+
+#[test]
+fn a_part_of_a_key_that_was_revoked() {
+    for signature in [life::BY_PART, life::BY_REVOKED_PART] {
+        assert!(signed(signature, life::FIRST).unwrap());
+        assert!(why(signed(signature, life::RENEWED)).contains("a part of the key"));
+    }
+    assert!(signed(life::BY_KEY, life::RENEWED).unwrap());
+}
+
+#[test]
+fn a_key_that_ended() {
+    let said = why(signed(life::AFTER_A_YEAR, life::FIRST));
+    assert!(said.contains("on 2027-02-01, and that ended on 2027-01-01"), "{said}");
+    assert!(signed(life::AFTER_A_YEAR, life::RENEWED).unwrap());
+}
+
+#[test]
+fn a_newer_copy_of_a_key() {
+    let id = life::ID.trim();
+    let with = |others: &[&str]| {
+        let others: Vec<String> = others.iter().map(|s| s.to_string()).collect();
+        renewed(life::FIRST, id, &others).unwrap()
+    };
+    assert!(!signed(life::BY_NEW_PART, life::FIRST).unwrap());
+    let key = with(&[MAKERS_KEY, life::RENEWED, "nothing", life::FIRST]);
+    assert!(signed(life::BY_NEW_PART, &key).unwrap() && signed(life::AFTER_A_YEAR, &key).unwrap());
+    assert!(signed(life::BY_REVOKED_PART, &key).is_err());
+    assert_eq!(with(&[life::FIRST]), with(&[]), "nothing new is no change");
+    assert_eq!(revoked(&key, id), None);
+
+    // An older copy can't take back that it was revoked, wherever it comes from
+    let gone = with(&[life::REPLACED, life::STOLEN]);
+    assert!(revoked(&gone, id).unwrap().all, "the worst of several reasons counts");
+    let again = renewed(&gone, id, &[life::FIRST.into(), life::RENEWED.into()]).unwrap();
+    assert!(signed(life::BY_NEW_PART, &again).is_err() && revoked(&again, id).is_some());
+
+    // nor can anybody else revoke it, or add a part of their own
+    use pgp::composed::{Deserializable, SignedPublicKey};
+    let parse = |text: &str| SignedPublicKey::from_string(text).unwrap().0;
+    let (mut mixed, other) = (parse(life::FIRST), parse(MAKERS_KEY));
+    mixed.details.revocation_signatures = parse(life::STOLEN).details.revocation_signatures;
+    mixed.primary_key = other.primary_key.clone();
+    mixed.details.users = other.details.users;
+    let mixed = mixed.to_armored_string(None.into()).unwrap();
+    assert_eq!(revoked(&mixed, MAKER), None);
+    assert!(is_in(&mixed, MAKER) && !signed(life::BY_PART, &mixed).unwrap());
+}
+
+#[test]
+fn a_key_that_somebody_else_signed_too() {
+    assert!(signed(life::BY_PART, life::SIGNED).unwrap());
+    assert_eq!(key_in(life::SIGNED).unwrap().name, "A maintainer <maintainer@example.org>");
+}
+
+#[test]
+fn a_signature_that_can_be_forged() {
+    let by = |signature: &[u8]| who_signed_file(life::FILE, signature, life::FRIEND);
+    assert_eq!(by(life::SHA256).unwrap().unwrap().name, "A friend <friend@example.org>");
+    assert!(why(by(life::SHA1)).contains("SHA1, which others can forge"));
+}
+
+#[test]
+fn text_from_others_stays_in_its_line() {
+    use crate::words::{day, plain, spaced};
+    assert_eq!(plain("Jo\x1b[2J\r\n\t\u{202e}x"), "Jo[2J x");
+    assert_eq!(["2026-02-28", "2028-02-29", "1970-01-01"], [1_772_236_800, 1_835_395_200, 0].map(day));
+    assert_eq!((day(1_798_675_199), day(1_798_675_200)), ("2026-12-30".into(), "2026-12-31".into()));
+    assert_eq!(spaced("ABCDEF"), "ABCD EF");
+}
+
+/// chimp, as if the maintainer from `life` had signed its package.
+fn by_a_life(signature: &[u8]) -> Fake {
+    use pgp::composed::{Deserializable, DetachedSignature};
+    let armored = DetachedSignature::from_reader_single(signature).unwrap().0.to_armored_string(None.into()).unwrap();
+    let mut forge = plain_release(&[("chimp-0.10.2-1-any.pkg.tar.zst.sig", &armored)]);
+    let text = String::from_utf8(life::FILE.into()).unwrap();
+    forge.sent.insert("text of chimp-0.10.2-1-any.pkg.tar.zst".into(), text);
+    forge.keys = life::FIRST.into();
+    forge
+}
+
+/// Follows it with chimp 0.10.0 installed, in a folder that stays.
+fn session<T>(forge: &Fake, dir: &Path, then: impl FnOnce(&mut Session) -> T) -> T {
+    let mut store = Store::at(dir.join("config")).unwrap();
+    if store.repos.is_empty() {
+        let f = Followed { key: Some(life::ID.trim().into()), ..followed(forge, Level::Signed) };
+        store.put(f, Some(life::FIRST)).unwrap();
+    }
+    let system = arch([("chimp", "0.10.0-1")]);
+    then(&mut Session { desk: desk(forge, &system, dir), store })
+}
+
+fn update_one(s: &mut Session) -> Result<Vec<Checked>> {
+    let f = s.store.repos[0].clone();
+    s.update_one(&f, false)
+}
+
+#[test]
+fn a_revocation_is_found_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut forge = by_a_life(life::BY_KEY);
+    session(&forge, dir.path(), |s| {
+        assert!(s.revoked_since().is_empty());
+        assert_eq!(update_one(s).unwrap().len(), 1);
+    });
+    forge.published = Some(life::STOLEN.into());
+    let found = |s: &mut Session| s.revoked_since().iter().map(|(_, r, new)| (r.day(), *new)).collect::<Vec<_>>();
+    let day = "2026-08-01".to_string();
+    session(&forge, dir.path(), |s| {
+        assert_eq!(found(s), [(day.clone(), true)]);
+        assert_eq!(found(s), [(day.clone(), false)], "you are told once");
+        assert_eq!(s.check(false, false).unwrap(), 1);
+    });
+    // Whoever has the account and the key can take it off the servers, but not out of here
+    forge.published = None;
+    session(&forge, dir.path(), |s| {
+        assert_eq!(found(s), [(day, false)]);
+        let said = why(update_one(s));
+        assert!(said.contains("revoked the key you trust for it on 2026-08-01: somebody else may have it"), "{said}");
+        assert!(s.known_keys("github.com/shanefagan/new").iter().all(|(id, key)| revoked(key, id).is_some()));
+    });
+}
+
+#[test]
+fn a_key_that_was_replaced_or_renewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut forge = by_a_life(life::BY_PART);
+    forge.keys = life::REPLACED.into(); // in the account now
+    session(&forge, dir.path(), |s| {
+        assert!(s.revoked_since().is_empty(), "nothing is wrong with what you have");
+        assert_eq!(update_one(s).unwrap().len(), 1, "it is older than the new key");
+    });
+    let forge = by_a_life(life::AFTER_THAT);
+    session(&forge, dir.path(), |s| {
+        assert!(why(update_one(s)).contains("it was replaced by another one. If they have"))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut forge = by_a_life(life::BY_NEW_PART);
+    assert!(session(&forge, dir.path(), update_one).is_err());
+    forge.keys = life::RENEWED.into();
+    assert_eq!(session(&forge, dir.path(), update_one).unwrap()[0].level, Level::Signed);
+}
+
+#[test]
+fn a_key_that_is_gone_from_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut forge = by_a_life(life::BY_KEY);
+    let account = |s: &Session| s.store.repos[0].account.clone();
+    session(&forge, dir.path(), |s| {
+        update_one(s).unwrap();
+        assert_eq!(account(s).as_deref(), Some("github.com/shanefagan"), "that is where it was");
+    });
+    forge.keys = String::new();
+    session(&forge, dir.path(), |s| {
+        assert!(why(update_one(s)).contains("install it anyway?")); // nobody is there to answer
+        assert!(account(s).is_some(), "and so it is asked again");
+    });
+    // One that never was in the account isn't missed there
+    let dir = tempfile::tempdir().unwrap();
+    session(&forge, dir.path(), |s| assert_eq!(update_one(s).unwrap().len(), 1));
+}
+
+#[test]
+fn a_release_with_odd_names() {
+    for tag in ["v1\x1b[2J", "", "v1\n"] {
+        let mut forge = fake(CHIMP);
+        forge.release.tag_name = tag.into();
+        assert!(why(offer(&forge)).contains("odd tag"));
+    }
+    let mut forge = fake(CHIMP);
+    forge.release.assets.push(asset("x\u{202e}bed.deb"));
+    assert!(why(offer(&forge)).contains("is no name for a file"));
+}
+
+#[test]
+fn servers_for_keys() {
+    let heard = Arc::default();
+    let server = serve("server", &heard, |path, _| match path {
+        "/vks/v1/by-fingerprint/AA" => (200, String::new(), life::FIRST.into()),
+        "/busy.gpg" => (503, String::new(), "later".into()),
+        "/jo.gpg" => (200, String::new(), MAKERS_KEY.into()),
+        _ => (404, String::new(), String::new()),
+    });
+    let host = server.address.trim_start_matches("http://").to_string();
+    let forges = crate::forges::Forges::at(internet(None).1, "http", &host);
+    let (repo, account) = (format!("{host}/jo/x"), format!("{host}/jo"));
+    for _ in 0..2 {
+        assert_eq!(forges.key_server("AA").unwrap().as_deref(), Some(life::FIRST));
+        assert_eq!(forges.key_server("BB").unwrap(), None);
+        assert_eq!(forges.keys(&repo, &account).unwrap(), MAKERS_KEY);
+        assert_eq!(forges.keys(&repo, "group").unwrap(), "");
+    }
+    assert_eq!(server.heard().len(), 4, "each is asked once");
+    assert!(why(forges.keys(&repo, "busy")).contains("answered 503"), "that doesn't mean that the key is gone");
+    let nobody = crate::forges::Forges::at(internet(None).1, "http", "127.0.0.1:1");
+    let fresh = with(&nobody, &Arch::default(), |d| d.fresh(&repo, &account, life::ID.trim(), life::FIRST)).unwrap();
+    assert_eq!((fresh.in_account, fresh.armored), (Some(false), renewed(life::FIRST, life::ID.trim(), &[]).unwrap()));
+}
+
+#[test]
+fn thousands_of_the_same_kind_dont_hide_the_rest() {
+    let mut c = holding(&[("etc/sudoers.d/x", "")]);
+    c.files.extend((0..3000).map(|n| (format!("usr/lib/modules/7/{n}.ko.zst"), 0o644)));
+    let lines = crate::commands::lines(&Brings::of(&c).findings);
+    assert_eq!(lines.len(), 22);
+    assert!(lines.iter().any(|(root, words)| *root && words.contains("sudo")));
+    assert_eq!(lines[21], (true, "and 2980 more like that (module); tagalong look --json has all of them".into()));
+}
+
+#[test]
+fn the_guide_has_the_words_that_are_said() {
+    let source = [
+        include_str!("follow.rs"),
+        include_str!("keys.rs"),
+        include_str!("proof.rs"),
+        include_str!("sign.rs"),
+        include_str!("package.rs"),
+    ]
+    .concat();
+    // as they are in the program: over several lines, and with something in the gaps
+    let flat = source.replace("\\\n", "").split_whitespace().collect::<Vec<_>>().join(" ");
+    let guide = include_str!("../docs/your-repository.md");
+    let table = guide.split_once("| It says |").unwrap().1;
+    let rows: Vec<&str> = table.lines().skip(2).filter_map(|l| l.split('|').nth(1)).collect();
+    assert!(rows.len() > 10);
+    for row in rows {
+        for words in row.split('…').map(|w| w.trim_matches([' ', ',', '.', ':'])).filter(|w| w.len() > 3) {
+            assert!(flat.contains(words), "{words:?} isn't said any more");
+        }
+    }
 }

@@ -60,9 +60,9 @@ well, and wants the key in its own keyring for that.
 
 ## What is checked
 
-Your package manager checks what comes from a repository, but hardly what you give it as a file. apt doesn't look for a
-signature on one, dnf only if you change its settings, and pacman only if it lies next to the file. So tagalong checks
-first, in the same way on every distribution, and hands over only what passed.
+Your package manager checks what comes from a repository, but hardly what you give it as a file. apt doesn't look for
+a signature on one, dnf only if you change its settings, and pacman only if it lies next to the file. So tagalong
+checks first, in the same way on every distribution, and hands over only what passed.
 
 Every file is compared with its SHA-256, from GitHub and from the release's `SHA256SUMS`, where there is one. Then it
 needs one of these, best first. Outside of GitHub there is only the first. The key is the one you accepted when you
@@ -84,6 +84,21 @@ followed. Root copies each file and compares it again before the package manager
 
 A project that signs nothing is refused, unless you add it with `--allow-unsigned`. When it starts to sign, add it
 again.
+
+### When a maintainer's key changes
+
+Before every update and with every `check`, tagalong looks for a newer copy of each key you trust: in the maintainer's
+account, and on [keys.openpgp.org](https://keys.openpgp.org), the public server for keys. That server learns which
+keys you ask about, and nothing else. Changes only count if the key itself signed them, so it doesn't matter who hands
+them out.
+
+- **Renewed**, or with a new subkey: it goes on without a word.
+- **Revoked**, because somebody else may have it: you get a notification, and nothing with that key is installed any
+  more. What you installed lately may not be the maintainer's either, so ask them. Your tagalong keeps this in mind,
+  even if whoever has the key takes the revocation off the servers again.
+- **Replaced** by a new key: what the old one signed before still counts. For the next release, you compare the new key
+  and add the repository again.
+- **Gone** from the account without a word: you are asked before the next update.
 
 ## What a package brings
 
@@ -173,39 +188,22 @@ supported yet. A private repository needs a signed `SHA256SUMS`, or signed tags 
 
 ## For maintainers
 
-Publish your packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in releases, with your public key in your account.
+[What tagalong expects of a repository](docs/your-repository.md) has all of it, with a workflow to copy. In short:
 
-If you build them yourself, or aren't on GitHub, sign the list of their checksums and upload both files with them:
+- Publish packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in releases, and sign your tags: `git tag -s v1.2.3`.
+- Have your public key in your account, and its fingerprint in your README, where it can be compared.
+- If GitHub builds the packages, add `actions/attest-build-provenance` to the workflow. That is enough for tagalong.
+- To have a signature on each package too, which anybody can check without tagalong, let the workflow stop at a draft,
+  and finish with `tagalong sign https://github.com/you/project v1.2.3`. It checks that each file was built from your
+  tag, signs all of them, and publishes after asking you.
+- If you build them yourself, or aren't on GitHub, sign the list of their checksums, and upload both files:
+  `sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS`, `gpg --armor --detach-sign SHA256SUMS`.
 
-```
-sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS
-gpg --armor --detach-sign SHA256SUMS
-```
-
-If GitHub builds them, sign your tags (`git tag -s v1.2.3`) and add `actions/attest-build-provenance` to the workflow
-that builds the packages. That is enough for tagalong. To have a signature on each package too, which anybody can
-check without tagalong, let the workflow stop at a draft (`gh release create --draft`), and finish on your computer:
-
-```
-tagalong sign https://github.com/you/project v1.2.3
-```
-
-It waits for the workflow, checks that each file was built from the tag you signed, signs the files and the list of
-checksums, and publishes after asking you. It needs GitHub's program `gh`, signed in once with `gh auth login`. Don't
-give the workflow your key instead: whoever gets into the account would have it too.
-
-On GitHub, turn on *immutable releases* in the repository's settings either way. Nothing can be added to one
-afterwards, so upload everything to a draft and publish that.
+Never give your key to a workflow. Whoever gets into the account would have it too.
 
 If your app should run in a sandbox, put one for
 [Blocker](https://github.com/shanefagan/blocker/blob/main/docs/policy.md#for-maintainers) into the package. It counts
 once a user accepts it.
-
-Then put your key's fingerprint into your README, where it can be compared:
-
-```
-tagalong add https://github.com/you/project --key 0123456789ABCDEF0123456789ABCDEF01234567
-```
 
 ## Limits for now
 

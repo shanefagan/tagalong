@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::github::{Asset, Building, Forge, GitHub, Owner, Release, Repo, TagRef, decoded};
+use crate::follow::repo_name;
+use crate::github::{Asset, Building, Forge, GitHub, Owner, Release, Repo, TagRef, decoded, json, text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -50,7 +52,11 @@ pub struct Forges {
     pub github: GitHub,
     /// `https`, but for the tests.
     scheme: &'static str,
+    /// The public server for keys. People publish there that a key was revoked, also those who lost their account.
+    key_server: String,
     kinds: RefCell<HashMap<String, Kind>>,
+    /// Keys that were asked for already, by address.
+    keys: RefCell<HashMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -90,13 +96,14 @@ fn file_name(link: &Link) -> String {
 
 impl Forges {
     pub fn new(github: GitHub) -> Self {
-        Self::at(github, "https")
+        Self::at(github, "https", "keys.openpgp.org")
     }
 
-    pub fn at(github: GitHub, scheme: &'static str) -> Self {
+    pub fn at(github: GitHub, scheme: &'static str, key_server: &str) -> Self {
         let known = [(GITHUB, Kind::GitHub), ("gitlab.com", Kind::GitLab), ("codeberg.org", Kind::Forgejo)];
         let kinds = known.into_iter().map(|(host, kind)| (host.to_string(), kind)).collect();
-        Self { github, scheme, kinds: RefCell::new(kinds) }
+        let (key_server, keys) = (key_server.into(), RefCell::default());
+        Self { github, scheme, key_server, kinds: RefCell::new(kinds), keys }
     }
 
     fn ask(&self, host: &str, path: &str) -> Result<reqwest::Response> {
@@ -106,10 +113,20 @@ impl Forges {
             .with_context(|| format!("{host} can't be reached"))
     }
 
+    /// Asks for keys only once: several repositories may have the same owner.
+    fn once(&self, what: String, ask: impl FnOnce() -> Result<String>) -> Result<String> {
+        if let Some(known) = self.keys.borrow().get(&what) {
+            return Ok(known.clone());
+        }
+        let found = ask()?;
+        self.keys.borrow_mut().insert(what, found.clone());
+        Ok(found)
+    }
+
     fn json<T: DeserializeOwned>(&self, host: &str, path: &str) -> Result<Option<T>> {
         let answer = self.ask(host, path)?;
         match answer.status().as_u16() {
-            200 => Ok(Some(self.github.block_on(answer.json()).with_context(|| format!("{host}'s answer to {path}"))?)),
+            200 => Ok(Some(self.github.block_on(json(answer)).with_context(|| format!("{host}'s answer to {path}"))?)),
             404 => Ok(None),
             429 => bail!("{host} answers a limited number of questions, and they are used up. Try again later"),
             other => bail!("{host} answered {other} to a question about {path}"),
@@ -123,7 +140,7 @@ impl Forges {
         }
         let says = |path: &str, key: &str| -> Result<Option<String>> {
             let answer = self.ask(host, path)?;
-            let body = self.github.block_on(answer.json::<Value>()).unwrap_or_default();
+            let body = self.github.block_on(json::<Value>(answer)).unwrap_or_default();
             Ok(body[key].as_str().map(str::to_string))
         };
         // GitLab tells its version only to its users, but it says so
@@ -163,8 +180,10 @@ impl Forge for Forges {
                 Repo { id: p.id, full_name: p.path_with_namespace, owner: Owner::default(), private: false }
             }
         };
-        ensure!(found.full_name.split('/').count() >= 2, "{host} calls it {:?}", found.full_name);
-        found.full_name = format!("{host}/{}", found.full_name);
+        let name = format!("{host}/{}", found.full_name);
+        // it goes into addresses, names of folders and the terminal
+        ensure!(repo_name(&name).is_ok_and(|n| n == name), "{host} calls it {:?}", found.full_name);
+        found.full_name = name;
         found.owner = Owner { login: owner(&found.full_name) };
         Ok(found)
     }
@@ -214,15 +233,36 @@ impl Forge for Forges {
 
     fn keys(&self, repo: &str, login: &str) -> Result<String> {
         let (host, path) = split(repo);
-        let login = login.strip_prefix(host).map_or(login, |rest| rest.trim_start_matches('/'));
-        if host == GITHUB {
-            return self.github.keys(path, login);
-        }
-        let answer = self.ask(host, &format!("/{login}.gpg"))?;
-        match answer.status().as_u16() {
-            200 => Ok(self.github.block_on(answer.text())?),
-            _ => Ok(String::new()), // a group has none
-        }
+        let login = login.strip_prefix(&format!("{host}/")).unwrap_or(login);
+        self.once(format!("{host}/{login}"), || {
+            if host == GITHUB {
+                return self.github.keys(path, login);
+            }
+            let answer = self.ask(host, &format!("/{login}.gpg"))?;
+            match answer.status().as_u16() {
+                200 => self.github.block_on(text(answer)),
+                other @ (429 | 500..) => bail!("the public keys of {login} can't be read: {host} answered {other}"),
+                _ => Ok(String::new()), // a group has none
+            }
+        })
+    }
+
+    fn key_server(&self, id: &str) -> Result<Option<String>> {
+        let host = &self.key_server;
+        let key = self.once(format!("{host}/{id}"), || {
+            let address = format!("{}://{host}/vks/v1/by-fingerprint/{id}", self.scheme);
+            self.github.block_on(async {
+                // nobody should have to wait long for this one
+                let ask = self.github.client.get(address).timeout(Duration::from_secs(10));
+                let answer = ask.send().await.with_context(|| format!("{host} can't be reached"))?;
+                match answer.status().as_u16() {
+                    200 => text(answer).await,
+                    404 => Ok(String::new()),
+                    other => bail!("{host} answered {other}"),
+                }
+            })
+        })?;
+        Ok(Some(key).filter(|k| !k.is_empty()))
     }
 
     fn download(&self, repo: &str, asset: &Asset, to: &mut dyn Write) -> Result<String> {

@@ -4,9 +4,10 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::brings::{Contents, tidy, wants_text};
+use crate::follow::sha256_of;
 use crate::github::Asset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,9 +113,15 @@ impl Family {
             ("x86", &["i686", "i386"]),
             ("arm", &["armv7h", "armv7hl", "armhf", "armv7"]),
         ];
+        // as a word of its own: box64 isn't for x64
+        let has = |name: &str, word: &str| {
+            let edge = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphanumeric());
+            name.match_indices(word)
+                .any(|(at, _)| edge(name[..at].chars().next_back()) && edge(name[at + word.len()..].chars().next()))
+        };
         let other = |name: &str| {
-            let mine = MACHINES.iter().filter(|(m, _)| *m == machine).any(|(_, x)| x.iter().any(|t| name.contains(t)));
-            !mine && MACHINES.iter().any(|(_, x)| x.iter().any(|t| name.contains(t)))
+            let mut named = MACHINES.iter().filter(|(_, words)| words.iter().any(|w| has(name, w))).peekable();
+            named.peek().is_some() && !named.any(|(m, _)| *m == machine)
         };
         assets.iter().filter(|a| self.is_for(&a.name) && !other(&a.name.to_lowercase())).collect()
     }
@@ -406,9 +413,16 @@ impl Family {
 
 const DEB_SCRIPTS: [&str; 5] = ["preinst", "postinst", "prerm", "postrm", "config"];
 
-/// The version in a tag: `v0.40.1`, `release-1.2`, `chimp-0.10.2`.
+/// The version in a tag: `v0.40.1`, `release-1.2`, `box64-0.3`, `x/v2.0-rc.1`.
 pub fn tag_version(tag: &str) -> &str {
-    tag.find(|c: char| c.is_ascii_digit()).map_or(tag, |at| &tag[at..])
+    let starts = |at: &usize| {
+        let before = &tag[..*at];
+        let before = before.strip_suffix(['v', 'V']).unwrap_or(before);
+        !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '.')
+    };
+    let digits = || tag.match_indices(|c: char| c.is_ascii_digit()).map(|(at, _)| at);
+    // `release1.2` has none that starts a word
+    digits().find(starts).or_else(|| digits().next()).map_or(tag, |at| &tag[at..])
 }
 
 /// A package's version without the packager's part: `1:0.40.1-1` is `0.40.1`.
@@ -475,21 +489,9 @@ pub fn went_well(code: Option<i32>, zypper: bool) -> bool {
     matches!((code, zypper), (Some(0), _) | (Some(102 | 103 | 106), true))
 }
 
+/// The copy is compared, and not what it was made from: that could change in between.
 pub fn copy_checked(from: &Path, to: &Path, sha256: &str) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
-    let (mut source, mut target) = (std::fs::File::open(from)?, std::fs::File::create_new(to)?);
-    let (mut hash, mut part) = (Sha256::new(), vec![0; 1 << 16]);
-    loop {
-        let n = source.read(&mut part)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&part[..n]);
-        target.write_all(&part[..n])?;
-    }
-    if hex::encode(hash.finalize()) != sha256 {
-        bail!("{} changed after it was checked", from.display());
-    }
+    std::io::copy(&mut std::fs::File::open(from)?, &mut std::fs::File::create_new(to)?)?;
+    ensure!(sha256_of(to)? == sha256, "{} changed after it was checked", from.display());
     Ok(())
 }

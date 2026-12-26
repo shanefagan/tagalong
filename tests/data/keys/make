@@ -1,0 +1,60 @@
+#!/bin/bash
+# Makes the files in this folder: a maintainer's key through the years, and signatures by it. New keys every time.
+set -euo pipefail
+cd "$(dirname "$0")"
+top=$(mktemp -d /tmp/ta.XXXX)
+trap 'for h in "$top"/*/; do gpgconf --homedir "$h" --kill all; done; rm -rf "$top"' EXIT
+g() { gpg "${batch[@]}" --homedir "$top/$home" --quiet --yes --no-auto-key-locate --pinentry-mode loopback --passphrase '' \
+    --faked-system-time "$day!" "$@"; }
+batch=(--batch)
+copy() { mkdir -m700 "$top/$1"; gpgconf --homedir "$top/$home" --kill all; cp -r "$top/$home/." "$top/$1"; home=$1; }
+export_to() { g --armor --export-options export-clean=no --export "$me" > "$1"; }
+sign() { g --local-user "$2!" --output "$1" --detach-sign file; }
+subkey() { g --with-colons --list-keys "$me" | awk -F: -v n="$1" '/^sub/ { s++ } /^fpr/ && s == n { print $10; exit }'; }
+printf 'a package\n' > file
+
+home=start day=20260101T120000
+mkdir -m700 "$top/start"
+g --quick-generate-key 'A maintainer <maintainer@example.org>' ed25519 sign,cert 1y
+me=$(g --with-colons --list-keys | awk -F: '/^fpr/ { print $10; exit }')
+g --quick-add-key "$me" ed25519 sign 1y
+export_to first.asc
+one=$(subkey 1)
+day=20260201T120000
+sign by-key.sig "$me"
+sign by-subkey.sig "$one"
+
+copy renewed; day=20260601T120000
+g --quick-set-expire "$me" 5y
+g --quick-add-key "$me" ed25519 sign 5y
+two=$(subkey 2)
+g --command-fd 0 --edit-key "$me" >/dev/null 2>&1 <<< $'key 1\nrevkey\ny\n1\n\ny\nsave'
+export_to renewed.asc
+day=20260701T120000
+sign by-new-subkey.sig "$two"
+day=20270201T120000
+sign after-a-year.sig "$me"
+home=start day=20260701T120000
+sign by-revoked-subkey.sig "$one"
+
+for why in stolen:1 replaced:2 unsaid:0; do
+    home=start
+    copy "${why%:*}"; day=20260801T120000
+    batch=(--no-tty)
+    printf 'y\n%s\n\ny\n' "${why#*:}" | g --command-fd 0 --output "$top/rev" --gen-revoke "$me" 2>/dev/null
+    batch=(--batch)
+    g --import "$top/rev"
+    export_to "${why%:*}.asc"
+done
+home=start day=20260901T120000
+sign after-that.sig "$me"
+
+# Somebody else signs the key, and signs a file with a hash that is broken
+copy friend; day=20260301T120000
+g --quick-generate-key 'A friend <friend@example.org>' rsa2048 sign,cert never
+g --local-user friend@example.org --quick-sign-key "$me"
+export_to signed-by-a-friend.asc
+g --armor --export friend@example.org > friend.asc
+g --local-user friend@example.org --digest-algo SHA1 --output sha1.sig --detach-sign file
+g --local-user friend@example.org --digest-algo SHA256 --output sha256.sig --detach-sign file
+echo "$me" > fingerprint

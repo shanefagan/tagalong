@@ -9,9 +9,11 @@ use sha2::{Digest, Sha256};
 use crate::brings::{Brings, Finding};
 use crate::forges::GITHUB;
 use crate::github::{Asset, Forge, Release, Repo, TagRef};
+use crate::keys::{self, Signer};
 use crate::package::{Family, Meta, System, tag_version, upstream};
-use crate::proof::{self, Level, Signer, TagCheck, Trust};
+use crate::proof::{self, Level, TagCheck, Trust};
 use crate::store::Followed;
+use crate::words::plain;
 
 /// A package whose file was checked, ready to be handed over.
 #[derive(Debug, Clone)]
@@ -134,6 +136,23 @@ pub struct Look {
     pub script_changed: bool,
 }
 
+/// A key you trust, with what its owner changed since you accepted it.
+pub struct Fresh {
+    pub armored: String,
+    /// None if the account couldn't be asked.
+    pub in_account: Option<bool>,
+    /// Who couldn't be asked, and why.
+    missing: Vec<String>,
+}
+
+impl Fresh {
+    pub fn say_what_is_missing(&self) {
+        for why in &self.missing {
+            println!("  · Whether the key was revoked couldn't be looked up: {}", plain(why));
+        }
+    }
+}
+
 /// What `add` found out about a repository's newest release.
 pub struct Offer {
     pub repo: Repo,
@@ -164,7 +183,11 @@ pub fn repo_name(text: &str) -> Result<String> {
             let host = host.rsplit('@').next().unwrap_or_default();
             format!("{}/{path}", host.split(':').next().unwrap_or_default()) // the port is for ssh
         }
-        (Some((_, rest)), _) => rest.split_once('@').map_or(rest, |(_, rest)| rest).to_string(),
+        // a name in front of the server isn't part of it, but one in the path is
+        (Some((_, rest)), _) => match rest.split_once('/') {
+            Some((host, path)) => format!("{}/{path}", host.rsplit('@').next().unwrap_or_default()),
+            None => rest.to_string(),
+        },
         (None, Some((_, rest))) => rest.replacen(':', "/", 1), // git@github.com:owner/name.git
         (None, None) => text.to_string(),
     };
@@ -174,7 +197,8 @@ pub fn repo_name(text: &str) -> Result<String> {
     if !parts[0].contains('.') && parts.len() == 2 {
         bail!("say where {name} is, with its address. On GitHub that is https://github.com/{name}");
     }
-    let host = parts.remove(0).trim_start_matches("www.");
+    let host = parts.remove(0).to_lowercase();
+    let host = host.trim_start_matches("www.");
     // the rest of an address on GitHub, or on Forgejo; a project on GitLab may be in a group of a group
     let pages = ["releases", "tags", "src", "issues", "pulls", "actions", "wiki"];
     let end = match host {
@@ -202,6 +226,40 @@ impl Desk<'_> {
             let _ = self.trust.set((self.fetch_trust)()?);
         }
         Ok(self.trust.get().expect("just set"))
+    }
+
+    /// Asks the maintainer's account and the public server for keys whether there is a newer copy. A revocation counts
+    /// wherever it is found, since only the owner of a key can make one.
+    pub fn fresh(&self, repo: &str, account: &str, id: &str, armored: &str) -> Result<Fresh> {
+        let (mut others, mut missing) = (Vec::new(), Vec::new());
+        let in_account = match self.forge.keys(repo, account) {
+            Ok(theirs) => {
+                let is_in = keys::is_in(&theirs, id);
+                others.push(theirs);
+                Some(is_in)
+            }
+            Err(e) => {
+                missing.push(format!("{e:#}"));
+                None
+            }
+        };
+        match self.forge.key_server(id) {
+            Ok(copy) => others.extend(copy),
+            Err(e) => missing.push(format!("{e:#}")),
+        }
+        Ok(Fresh { armored: keys::renewed(armored, id, &others)?, in_account, missing })
+    }
+
+    /// The newest release. Its words end up in the terminal and in names of files.
+    fn release(&self, repo: &Repo) -> Result<Release> {
+        let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(repo))?;
+        let fine = |s: &str| !s.is_empty() && plain(s) == s;
+        ensure!(fine(&release.tag_name), "{} has a release with an odd tag: {:?}", repo.full_name, release.tag_name);
+        for name in release.assets.iter().map(|a| &a.name) {
+            let file = fine(name) && !name.contains('/') && !name.starts_with(['.', '-']);
+            ensure!(file, "{name:?} in {} is no name for a file", release.tag_name);
+        }
+        Ok(release)
     }
 
     fn files<'r>(&self, repo: &str, release: &'r Release) -> Result<Vec<&'r Asset>> {
@@ -247,12 +305,12 @@ impl Desk<'_> {
                 std::str::from_utf8(&data).ok().filter(|t| t.starts_with("-----BEGIN PGP SIGNED MESSAGE-----"));
             let found = match inside {
                 Some(message) => self
-                    .with_keys(case, |keys| proof::who_signed_text(message, keys), |(_, by)| by.is_some())?
+                    .with_keys(case, |keys| keys::who_signed_text(message, keys), |(_, by)| by.is_some())?
                     .map(|(inside, by)| {
                         text = inside.into_bytes();
                         by
                     }),
-                None => self.with_keys(case, |keys| proof::who_signed_file(&text, &data, keys), Option::is_some)?,
+                None => self.with_keys(case, |keys| keys::who_signed_file(&text, &data, keys), Option::is_some)?,
             };
             match found {
                 Ok(Some(signer)) if case.accepts(&signer) => {
@@ -261,7 +319,7 @@ impl Desk<'_> {
                 }
                 Ok(Some(signer)) => why = format!("{name} is by another key ({})", signer.fingerprint),
                 Ok(None) => {
-                    let key = proof::claimed_key(&data).unwrap_or_else(|| "a key".into());
+                    let key = keys::claimed_key(&data).unwrap_or_else(|| "a key".into());
                     why = format!(
                         "{name} is by {key}, which isn't in the maintainer's account (if they publish it somewhere \
                          else, --key also takes a file)"
@@ -331,8 +389,6 @@ impl Desk<'_> {
 
     /// Downloads a file unless it is there, and compares it with the checksums there are.
     fn fetch(&self, case: &Case, asset: &Asset, signed: bool) -> Result<(PathBuf, String)> {
-        let fine = |s: &str| !s.contains(['/', '\0', '\n']) && !s.starts_with(['.', '-']);
-        ensure!(fine(&asset.name), "{:?} is no name for a file", asset.name);
         let (repo, tag) = (&case.repo.full_name, &case.release.tag_name);
         let dir = self.downloads.join(repo.replace('/', "_")).join(tag.replace('/', "_"));
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
@@ -344,7 +400,7 @@ impl Desk<'_> {
             asset.name
         );
 
-        let sha256 = match std::fs::read(&path).map(|d| hex::encode(Sha256::digest(d))) {
+        let sha256 = match sha256_of(&path) {
             Ok(have) if asset.sha256().or(listed.map(|(_, said)| said)) == Some(have.as_str()) => have,
             _ => {
                 let part = dir.join("download.part");
@@ -369,7 +425,7 @@ impl Desk<'_> {
         let signature = &Asset { size: signature.size.or(Some(SMALL)), ..signature.clone() };
         self.forge.download(&case.repo.full_name, signature, &mut data)?;
         let file = std::fs::read(path)?;
-        let found = self.with_keys(case, |keys| proof::who_signed_file(&file, &data, keys), Option::is_some)?;
+        let found = self.with_keys(case, |keys| keys::who_signed_file(&file, &data, keys), Option::is_some)?;
         // One that doesn't count is as good as none. What there was before decides whether that is enough.
         Ok(found.ok().flatten().filter(|s| case.accepts(s)))
     }
@@ -401,6 +457,15 @@ impl Desk<'_> {
                 }
             },
         };
+        // Before anything looks into the file
+        if let Some(before) = case.followed.map(|f| f.proof).filter(|before| level.is_less_than(*before)) {
+            bail!(
+                "{} is {}. Before, it was {}. If the maintainer changed that on purpose, add the repository again",
+                asset.name,
+                level.words(),
+                before.words()
+            );
+        }
         let meta = self.system.read(&path)?;
         Ok(Checked { meta, path, sha256, level, by })
     }
@@ -444,7 +509,7 @@ impl Desk<'_> {
     pub fn offer(&self, name: &str, ask: &Ask) -> Result<Offer> {
         let packages = ask.packages;
         let repo = self.forge.repo(name)?;
-        let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(&repo))?;
+        let release = self.release(&repo)?;
         self.files(&repo.full_name, &release)?; // before anything else is asked
         let mut case = Case::new(repo, release);
         (case.signer, case.pinned, case.known) = (ask.signer, ask.key, ask.known);
@@ -518,7 +583,7 @@ impl Desk<'_> {
             None => false, // removed by hand: it isn't brought back
             Some(have) => self.system.newer(version, upstream(have))?,
         };
-        Ok(newer.then(|| (version.to_string(), have.unwrap_or_default())))
+        Ok(newer.then(|| (plain(version), have.unwrap_or_default())))
     }
 
     /// Checks a newer release as strictly as the first one.
@@ -529,7 +594,7 @@ impl Desk<'_> {
             "{} is another repository now than the one you followed. If that's right, remove it and add it again",
             f.repo
         );
-        let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(&repo))?;
+        let release = self.release(&repo)?;
         let mut case = Case::new(repo, release);
         (case.pinned, case.followed) = (f.key.as_deref(), Some(f));
         let _ = case.keys.set(keys.to_string());
@@ -541,16 +606,6 @@ impl Desk<'_> {
             }
         }
         let packages = self.collect(&case, |_| Ok(want))?;
-        for p in &packages {
-            ensure!(
-                !p.level.is_less_than(f.proof),
-                "{} {} is {}. Before, it was {}. If the maintainer changed that on purpose, add the repository again",
-                p.meta.name,
-                p.meta.version,
-                p.level.words(),
-                f.proof.words()
-            );
-        }
         self.only_newer(packages, &case.release.tag_name)
     }
 
@@ -589,6 +644,13 @@ impl Desk<'_> {
         }
         Ok(out)
     }
+}
+
+/// Packages can be larger than what you want to have in memory.
+pub fn sha256_of(path: &Path) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(hex::encode(hash.finalize()))
 }
 
 pub fn clean(downloads: &Path) {

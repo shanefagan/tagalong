@@ -23,6 +23,13 @@ pub struct Finding {
     pub words: String,
 }
 
+impl Finding {
+    /// The first word of the key, such as `module` or `service`.
+    pub fn kind(&self) -> &str {
+        self.key.split(' ').next().unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Brings {
     pub findings: Vec<Finding>,
@@ -56,15 +63,43 @@ fn inside<'a>(path: &'a str, dir: &str, end: &str) -> Option<&'a str> {
 const UNITS: &str = "/systemd/system/";
 const USER_UNITS: &str = "/systemd/user/";
 const APPS: &str = "usr/share/applications/";
+const ACTIONS: &str = "usr/share/polkit-1/actions/";
+const BUS: &str = "usr/share/dbus-1/system-services/";
+const TMPFILES: &str = "usr/lib/tmpfiles.d/";
 
 pub fn wants_text(path: &str) -> bool {
     inside(path, UNITS, ".service").is_some()
         || path.starts_with(APPS) && path.ends_with(".desktop")
-        || inside(path, "usr/share/polkit-1/actions/", ".policy").is_some()
-        || inside(path, "usr/share/dbus-1/system-services/", ".service").is_some()
+        || inside(path, ACTIONS, ".policy").is_some()
+        || inside(path, BUS, ".service").is_some()
+        || inside(path, TMPFILES, ".conf").is_some()
 }
 
-/// The last value of a key in an INI-like file. An empty one takes back those before it, as in systemd.
+/// One section of an INI-like file as systemd reads it: a line that ends with a backslash goes on in the next one, and
+/// what stands in another section doesn't count, whatever it says.
+fn section(text: &str, name: &str) -> String {
+    let mut out = String::new();
+    let (mut inside, mut goes_on) = (false, false);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with(['#', ';']) || (line.is_empty() && !goes_on) {
+            continue;
+        }
+        if !goes_on && line.starts_with('[') {
+            inside = line == format!("[{name}]");
+            continue;
+        }
+        let (part, more) = line.strip_suffix('\\').map_or((line, false), |part| (part, true));
+        if inside {
+            out += part;
+            out.push(if more { ' ' } else { '\n' });
+        }
+        goes_on = more;
+    }
+    out
+}
+
+/// The last value of a key in a section. An empty one takes back those before it, as in systemd.
 fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().rev().find_map(|l| l.trim().strip_prefix(key)?.trim_start().strip_prefix('=')).map(str::trim)
 }
@@ -242,18 +277,32 @@ fn place(path: &str) -> Option<Finding> {
     if is(&sources).is_some() {
         return root("source", "it adds another source of packages");
     }
+    if is(&["etc/ssh/sshd_config.d/"]).is_some() {
+        return root("ssh", "it changes who may log in from outside");
+    }
     if is(&["etc/pam.d/"]).is_some() || path.starts_with("usr/lib") && path.contains("/security/pam_") {
         return root("pam", "it takes part when somebody logs in");
     }
-    if is(&["etc/cron.d/", "etc/cron.hourly/", "etc/cron.daily/", "etc/cron.weekly/", "etc/cron.monthly/"]).is_some() {
+    let cron = ["etc/cron.d/", "etc/cron.hourly/", "etc/cron.daily/", "etc/cron.weekly/", "etc/cron.monthly/"];
+    if is(&cron).is_some() || is(&["var/spool/cron/", "etc/logrotate.d/"]).is_some() || path == "etc/crontab" {
         return root("cron", "it runs as root on a schedule");
     }
-    let start =
-        ["usr/lib/systemd/system-generators/", "usr/lib/systemd/system-sleep/", "usr/lib/systemd/system-shutdown/"];
+    let start = [
+        "usr/lib/systemd/system-generators/",
+        "usr/lib/systemd/system-environment-generators/",
+        "usr/lib/systemd/system-sleep/",
+        "usr/lib/systemd/system-shutdown/",
+    ];
     let boot =
         ["usr/lib/initcpio/", "usr/lib/dracut/modules.d/", "usr/share/initramfs-tools/", "etc/init.d/", "etc/grub.d/"];
     if is(&start).is_some() || is(&boot).is_some() {
         return root("boot", "it runs as root when the system starts, sleeps or stops");
+    }
+    if is(&["usr/lib/kernel/install.d/", "etc/kernel/install.d/", "etc/kernel/postinst.d/"]).is_some() {
+        return root("kernels", "it runs as root when a kernel is installed");
+    }
+    if path.ends_with(".pth") && path.contains("/python") {
+        return root("python", "it runs whenever a program in Python starts, also as root");
     }
     if is(&["usr/lib/NetworkManager/dispatcher.d/", "etc/NetworkManager/dispatcher.d/"]).is_some() {
         return root("network", "it runs as root when the network changes");
@@ -269,8 +318,22 @@ fn place(path: &str) -> Option<Finding> {
         return root("loader", "it changes which libraries programs load");
     }
     let session = |words: String| Some(finding(false, format!("session {path}"), words));
-    if let Some((name, _)) = path.split_once(UNITS).and_then(|(_, r)| r.split_once(".service.d/")) {
-        return root("changes", &format!("it changes the service {name}"));
+    if let Some((name, _)) = path.split_once(UNITS).and_then(|(_, r)| r.split_once(".d/")) {
+        let name = name.trim_end_matches(".service");
+        return root(
+            "changes",
+            &if name == "service" {
+                "it changes every service".into()
+            } else {
+                format!("it changes the service {name}")
+            },
+        );
+    }
+    if is(&["usr/lib/systemd/system-preset/", "etc/systemd/system-preset/"]).is_some() {
+        return root("preset", "it changes which services start by themselves");
+    }
+    if path == "etc/environment" || is(&["etc/systemd/system.conf.d/", "usr/lib/systemd/system.conf.d/"]).is_some() {
+        return root("environment", "it changes the environment of every program");
     }
     if let Some(name) = inside(path, USER_UNITS, ".service") {
         return session(format!("the service {} runs in your session", name.trim_end_matches('@')));
@@ -278,10 +341,20 @@ fn place(path: &str) -> Option<Finding> {
     if let Some(name) = inside(path, "etc/xdg/autostart/", ".desktop") {
         return session(format!("{name} starts when you log in"));
     }
-    if is(&["etc/profile.d/", "etc/fish/conf.d/", "usr/share/fish/vendor_conf.d/", "etc/zsh/", "etc/bash.bashrc.d/"])
-        .is_some()
-    {
+    let shells =
+        ["etc/profile.d/", "etc/fish/conf.d/", "usr/share/fish/vendor_conf.d/", "etc/zsh/", "etc/bash.bashrc.d/"];
+    if is(&shells).is_some() {
         return session(format!("it runs in every shell you open ({path})"));
+    }
+    let desktop = [
+        "usr/lib/environment.d/",
+        "usr/lib/systemd/user-environment-generators/",
+        "usr/lib/systemd/user-generators/",
+        "etc/X11/xinit/xinitrc.d/",
+        "etc/X11/Xsession.d/",
+    ];
+    if is(&desktop).is_some() {
+        return session(format!("it takes part when your session starts ({path})"));
     }
     None
 }
@@ -323,13 +396,14 @@ impl Brings {
         let text = |path: &str| c.texts.get(path).map(String::as_str).unwrap_or_default();
         for (path, mode) in &c.files {
             if let Some(name) = inside(path, UNITS, ".service") {
-                out.findings.push(service(name, text(path)));
-                let limits = text(path).lines().filter_map(|l| l.trim().split_once('='));
+                let unit = &section(text(path), "Service");
+                out.findings.push(service(name, unit));
+                let limits = unit.lines().filter_map(|l| l.trim().split_once('='));
                 let limits = limits.filter(|(k, _)| is_limit(k)).map(|(k, v)| (k.to_string(), v.trim().to_string()));
                 out.limits.insert(name.into(), limits.collect());
-                out.rights.insert(name.into(), given(text(path)));
-            } else if let Some(id) = inside(path, "usr/share/dbus-1/system-services/", ".service") {
-                let unit = text(path);
+                out.rights.insert(name.into(), given(unit));
+            } else if let Some(id) = inside(path, BUS, ".service") {
+                let unit = &section(text(path), "D-BUS Service");
                 if value(unit, "SystemdService").is_none() && matches!(value(unit, "User"), None | Some("root")) {
                     out.findings.push(finding(
                         true,
@@ -337,15 +411,19 @@ impl Brings {
                         format!("other programs can start {id} as root"),
                     ));
                 }
-            } else if inside(path, "usr/share/polkit-1/actions/", ".policy").is_some() {
+            } else if inside(path, ACTIONS, ".policy").is_some() {
                 for id in free_actions(text(path)) {
                     let words = format!("programs in your session may do {id} as root without a password");
                     out.findings.push(finding(true, format!("polkit {id}"), words));
                 }
+            } else if inside(path, TMPFILES, ".conf").is_some() {
+                for (place, words) in far_away(text(path)) {
+                    out.findings.push(finding(true, format!("tmpfiles {place}"), words));
+                }
             } else if let Some(app) = path.strip_prefix(APPS) {
-                if app.ends_with(".desktop") && !is_on(value(text(path), "NoDisplay")) {
-                    // the first Name is the app's; later ones are its menu entries
-                    let name = text(path).lines().find_map(|l| l.strip_prefix("Name="));
+                let entry = section(text(path), "Desktop Entry");
+                if app.ends_with(".desktop") && !is_on(value(&entry, "NoDisplay")) {
+                    let name = entry.lines().find_map(|l| l.strip_prefix("Name="));
                     let id = app.trim_end_matches(".desktop");
                     out.apps.push(name.unwrap_or(id).to_string());
                     out.app_ids.push(id.to_string());
@@ -420,16 +498,38 @@ impl Brings {
     }
 }
 
+/// Files that systemd-tmpfiles makes or changes as root outside of the places that are meant for it.
+fn far_away(lines: &str) -> Vec<(String, String)> {
+    let usual = ["/run/", "/var/", "/tmp/", "/sys/", "/srv/", "%"];
+    let place = |l: &str| {
+        let mut words = l.split_whitespace();
+        let (kind, path) = (words.next()?, words.next()?.trim_matches(['"', '\'']).to_string());
+        let far = !kind.starts_with('#') && !usual.iter().any(|dir| path.starts_with(dir));
+        let words = format!("it makes, changes or removes {path} as root when the system starts");
+        (far || path.contains("..")).then_some((path, words))
+    };
+    lines.lines().filter_map(place).collect()
+}
+
 /// The actions in a polkit policy that need no password.
 fn free_actions(policy: &str) -> Vec<String> {
+    let mut parts = policy.split("<!--");
+    let first = parts.next().unwrap_or_default().to_string();
+    let policy = parts.fold(first, |all, part| all + part.split_once("-->").map_or("", |(_, rest)| rest));
+    let blank = |text: &str| text.starts_with(char::is_whitespace);
     let mut out = Vec::new();
-    for part in policy.split("<action ").skip(1) {
-        let action = part.split("</action>").next().unwrap_or_default();
-        let id = action.split_once("id=").map(|(_, r)| r.trim_start_matches(['"', '\''])).unwrap_or_default();
-        let id = id.split(['"', '\'']).next().unwrap_or_default();
+    for action in policy.split("<action").skip(1).filter(|a| blank(a)) {
+        let action = action.split("</action").next().unwrap_or_default();
+        // name="value" name='value'
+        let words: Vec<&str> = action.split('>').next().unwrap_or_default().split(['"', '\'']).collect();
+        let is_id = |name: &str| name.trim_end().strip_suffix('=').is_some_and(|n| n.trim() == "id");
+        let id = words.chunks(2).find(|pair| is_id(pair[0])).and_then(|pair| pair.get(1)).unwrap_or(&"");
         let free = |tag: &str| {
-            let inside = action.split_once(&format!("<{tag}>")).map(|(_, r)| r.split('<').next().unwrap_or_default());
-            inside.is_some_and(|v| v.trim() == "yes")
+            let start = format!("<{tag}");
+            let found = action.split(&start).skip(1).filter(|rest| blank(rest) || rest.starts_with('>'));
+            let mut values = found.filter_map(|rest| rest.split_once('>')?.1.split('<').next());
+            // one that is written in a roundabout way has something to hide
+            values.any(|v| v.trim() == "yes" || v.contains('&'))
         };
         if !id.is_empty() && ["allow_any", "allow_inactive", "allow_active"].iter().any(|t| free(t)) {
             out.push(id.to_string());

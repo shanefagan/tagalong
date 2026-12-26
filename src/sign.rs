@@ -4,9 +4,10 @@
 //! workflow stops at a draft. A signature says "this is mine", and the files come from somewhere else: that is why
 //! each one has to be proven to come from the signed tag before it gets one.
 //!
-//! `gpg` signs, and asks for the passphrase as usual. GitHub's own program `gh` does what needs the right to change
-//! something, so that tagalong never has a token that may.
+//! `gpg` signs, and asks for the passphrase as usual. GitHub's own program `gh` does everything that changes something.
+//! tagalong borrows its token, but only to read.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -15,10 +16,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::follow::{Sums, is_sums, signs};
-use crate::forges::{GITHUB, split};
-use crate::github::{Building, Forge, Repo};
-use crate::proof::{self, Level, TagCheck};
+use crate::ask;
+use crate::follow::{Sums, is_sums, repo_name, signs};
+use crate::forges::{Forges, GITHUB, split};
+use crate::github::{Building, Forge, GitHub, Repo};
+use crate::keys;
+use crate::proof::{self, Level, TagCheck, Trust};
+use crate::store::cache_dir;
 
 /// How well a file is proven to come from a tag, by its name and its SHA-256.
 type Prove<'a> = dyn Fn(&Repo, &TagCheck, &str, &str) -> Result<Level> + 'a;
@@ -58,7 +62,7 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
 }
 
 /// The token that `gh` has, for questions that would otherwise be counted.
-pub fn token() -> Option<String> {
+fn token() -> Option<String> {
     let out = Command::new("gh").args(["auth", "token"]).stderr(Stdio::null()).output().ok()?;
     let token = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !token.is_empty()).then_some(token)
@@ -180,7 +184,7 @@ impl Bench<'_> {
                 c.arg("--armor");
             }
             run(c.arg("--output").arg(&to).arg(&from))?;
-            let by = proof::who_signed_file(&std::fs::read(&from)?, &std::fs::read(&to)?, &known)?;
+            let by = keys::who_signed_file(&std::fs::read(&from)?, &std::fs::read(&to)?, &known)?;
             ensure!(by.is_some_and(|by| by.fingerprint == key), "the signature for {file} doesn't check out");
             upload.arg(to);
         }
@@ -192,4 +196,34 @@ impl Bench<'_> {
     pub fn publish(&self, name: &str, tag: &str) -> Result<()> {
         run(self.gh("edit", name, tag).arg("--draft=false")).map(drop)
     }
+}
+
+/// `tagalong sign`
+pub fn command(repo: &str, tag: &str, yes: bool) -> Result<u8> {
+    let name = repo_name(repo)?;
+    // gh is signed in here, and its token isn't counted together with everybody else's questions
+    let forges = Forges::new(GitHub::with_token(token())?);
+    let (cache, trust) = (cache_dir()?, OnceCell::new());
+    let prove = |repo: &Repo, signed: &TagCheck, file: &str, sha256: &str| {
+        if trust.get().is_none() {
+            let _ = trust.set(Trust::fetch(&forges.github, &cache.join("trust"))?);
+        }
+        proof::check_file(&forges, repo, tag, signed, file, sha256, trust.get().expect("just set"))
+    };
+    let (gh, gpg) = ("gh".into(), "gpg".into());
+    let bench = Bench { forge: &forges, gh, gpg, keys: None, prove: Box::new(prove), pause: Duration::from_secs(15) };
+
+    let dir = cache.join("sign");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
+    let done = bench.sign(&name, tag, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let page = done?;
+    if !yes && !ask("Publish it? In an immutable release, nothing can be changed afterwards.", "add --yes")? {
+        println!("It is signed, and still a draft: {page}");
+        return Ok(1);
+    }
+    bench.publish(&name, tag)?;
+    println!("{name} {tag} is published.");
+    Ok(0)
 }

@@ -1,12 +1,17 @@
 //! The tokens for private repositories, one for each owner: in the desktop's keyring, or on a system without
 //! one in a file that only you can read.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+
+use crate::follow::repo_name;
+use crate::forges;
+use crate::github::GitHub;
+use crate::store::config_dir;
 
 pub struct Secrets {
     dir: PathBuf,
@@ -100,4 +105,53 @@ pub fn tidy(text: &str) -> Result<&str> {
         "that isn't a token from GitHub; one looks like github_pat_…"
     );
     Ok(token)
+}
+
+/// The owner in `https://github.com/owner`, or in the address of a repository.
+fn owner_name(text: &str) -> Result<String> {
+    ensure!(text.contains('.'), "say where that is, with an address: https://github.com/{text}");
+    let name = repo_name(text).or_else(|_| repo_name(&format!("{}/x", text.trim_end_matches('/'))))?;
+    let (host, path) = forges::split(&name);
+    ensure!(host == forges::GITHUB, "private repositories are only supported on GitHub for now");
+    Ok(path.split('/').next().unwrap_or_default().to_string())
+}
+
+pub fn login(github: &GitHub, owner: &str) -> Result<u8> {
+    let owner = owner_name(owner)?;
+    let mut text = String::new();
+    if std::io::stdin().is_terminal() {
+        println!("To read {owner}'s private repositories, GitHub wants a token. Make one here:\n");
+        println!("  {}\n", form(&owner));
+        println!(
+            "The form is filled in, so that it can only read. Choose the repositories under \"Repository access\"."
+        );
+        text = rpassword::prompt_password("The token (it isn't shown when you paste it): ")?;
+    } else {
+        std::io::stdin().read_line(&mut text)?;
+    }
+    let token = tidy(&text)?;
+    let about = github.whose(token)?;
+    print!("GitHub knows it as a token of {}", about.login);
+    println!("{}", about.ends.map(|day| format!(", until {day}.")).unwrap_or_else(|| ". It has no end.".into()));
+    if let Some(scopes) = about.scopes {
+        println!(
+            "⚠ It is one of the old kind, which may do more than read ({scopes}). One made with the form is safer."
+        );
+    }
+    match Secrets::at(config_dir()?, true).keep(&owner, token)? {
+        Kept::Keyring => println!("It is in your keyring now."),
+        Kept::File(path) => {
+            println!("There is no keyring here that takes it, so it is in a file only you can read: {}", path.display())
+        }
+    }
+    println!("Go on with: tagalong add https://github.com/{owner}/…");
+    Ok(0)
+}
+
+pub fn logout(owner: &str) -> Result<u8> {
+    let owner = owner_name(owner)?;
+    ensure!(Secrets::at(config_dir()?, true).forget(&owner)?, "there is no token for {owner}");
+    println!("The token for {owner} is gone from here. To end it for good, delete it on GitHub:");
+    println!("  https://github.com/settings/personal-access-tokens");
+    Ok(0)
 }

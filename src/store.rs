@@ -25,8 +25,18 @@ pub struct Followed {
     /// Whose key it is, as the key says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_by: Option<String>,
+    /// The account in which the key was found, if it was in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// How well its files could be checked so far. Less than that isn't accepted later.
     pub proof: Level,
+}
+
+impl Followed {
+    /// Where to look for the key.
+    pub fn account(&self) -> String {
+        self.account.clone().unwrap_or_else(|| owner_of(&self.repo))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -110,9 +120,7 @@ impl Store {
 
     pub fn put(&mut self, new: Followed, key: Option<&str>) -> Result<()> {
         if let (Some(id), Some(armored)) = (&new.key, key) {
-            let keys = self.dir.join("keys");
-            std::fs::create_dir_all(&keys)?;
-            write(&keys.join(format!("{id}.asc")), armored)?;
+            self.keep_key(id, armored)?;
         }
         self.repos.retain(|r| !r.repo.eq_ignore_ascii_case(&new.repo));
         self.repos.push(new);
@@ -120,7 +128,13 @@ impl Store {
         self.save()
     }
 
-    /// The pinned key itself. GitHub isn't asked for it again.
+    pub fn keep_key(&self, id: &str, armored: &str) -> Result<()> {
+        let keys = self.dir.join("keys");
+        std::fs::create_dir_all(&keys)?;
+        write(&keys.join(format!("{id}.asc")), armored)
+    }
+
+    /// The key itself, as you accepted it, with what its owner changed since.
     pub fn key(&self, id: &str) -> Result<String> {
         let path = self.dir.join("keys").join(format!("{id}.asc"));
         std::fs::read_to_string(&path).with_context(|| format!("the key {} can't be read", path.display()))

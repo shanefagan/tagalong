@@ -1,0 +1,556 @@
+//! What the commands do that have to do with repositories you follow, or might.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::json;
+
+use crate::brings::{Brings, Finding};
+use crate::follow::{self, Ask, Checked, Desk, Fresh, Offer, repo_name};
+use crate::github::{Building, SignIn};
+use crate::keys::{self, Revoked, key_in, tidy_fingerprint};
+use crate::package::{hand_over, tag_version, upstream};
+use crate::proof::Level;
+use crate::store::{Followed, Store};
+use crate::words::{plain, spaced};
+use crate::{UPDATES, ask, blocker, complain, forges};
+
+pub struct Session<'a> {
+    pub desk: Desk<'a>,
+    pub store: Store,
+}
+
+/// What `add` is told besides the address.
+pub struct New {
+    pub key: Option<String>,
+    pub signer: Option<String>,
+    pub packages: Vec<String>,
+    pub allow_unsigned: bool,
+    pub no_install: bool,
+}
+
+const NOTHING: &str = "You follow nothing yet: tagalong add https://github.com/owner/name";
+
+/// Findings as they are shown: whether something is about root, and the words. Drivers may have thousands of files of
+/// the same kind, between which nobody would see the rest.
+pub fn lines(findings: &[Finding]) -> Vec<(bool, String)> {
+    const MOST: usize = 20;
+    let (mut out, mut kinds) = (Vec::new(), Vec::<(&str, usize)>::new());
+    for f in findings {
+        let at = kinds.iter().position(|(kind, _)| *kind == f.kind()).unwrap_or_else(|| {
+            kinds.push((f.kind(), 0));
+            kinds.len() - 1
+        });
+        kinds[at].1 += 1;
+        if kinds[at].1 <= MOST {
+            out.push((f.root, plain(&f.words)));
+        }
+    }
+    for (kind, n) in kinds.into_iter().filter(|(_, n)| *n > MOST) {
+        let root = findings.iter().any(|f| f.root && f.kind() == kind);
+        out.push((root, format!("and {} more like that ({kind}); tagalong look --json has all of them", n - MOST)));
+    }
+    out
+}
+
+/// Prints what a package brings, or what is new in an update. Returns whether that includes something new
+/// that runs as root.
+fn show(desk: &Desk, p: &Checked) -> bool {
+    let look = match desk.look(p) {
+        Ok(look) => look,
+        Err(e) => {
+            println!("  ⚠ What {} brings can't be read: {e:#}", p.meta.name);
+            return true;
+        }
+    };
+    let indent = "    ";
+    if let Some(new) = &look.new {
+        for line in lines(new) {
+            println!("{indent}{} new: {}", if line.0 { "⚠" } else { "·" }, line.1);
+        }
+        if look.script_changed {
+            println!("{indent}· the script that runs as root changed (tagalong look shows it)");
+        }
+        return new.iter().any(|f| f.root);
+    }
+    show_all(&look.all);
+    false
+}
+
+pub fn show_all(all: &Brings) {
+    let indent = "    ";
+    for (root, words) in lines(&all.findings) {
+        println!("{indent}{} {words}", if root { "⚠" } else { "·" });
+    }
+    if !all.findings.iter().any(|f| f.root) {
+        println!("{indent}· nothing in it runs as root by itself");
+    }
+    for (what, names) in [("app", &all.apps), ("command", &all.commands)] {
+        let (some, more) =
+            (names.iter().take(6).map(|n| plain(n)).collect::<Vec<_>>().join(", "), names.len().saturating_sub(6));
+        match names.len() {
+            0 => {}
+            1 => println!("{indent}· {what}: {some}"),
+            _ if more > 0 => println!("{indent}· {what}s: {some} and {more} more"),
+            _ => println!("{indent}· {what}s: {some}"),
+        }
+    }
+}
+
+fn install(packages: &[Checked], desk: &Desk, new: bool) -> Result<bool> {
+    let files: Vec<_> = packages.iter().map(|p| (p.sha256.clone(), p.path.clone())).collect();
+    let done = hand_over(&files)?;
+    if done {
+        if blocker::is_here() {
+            let contents = packages.iter().filter_map(|p| desk.system.contents(&p.path).ok());
+            let apps: Vec<String> = contents.flat_map(|c| Brings::of(&c).app_ids).collect();
+            blocker::tell(&apps, new);
+        }
+        follow::clean(&desk.downloads);
+        let here = std::env::current_exe().unwrap_or_default();
+        if packages.iter().any(|p| p.meta.name == "tagalong") && !here.starts_with("/usr/bin") {
+            println!("tagalong is in /usr/bin now. This was another one, which isn't updated: {}", here.display());
+            println!("If `just install` put it there, remove it with: cargo uninstall tagalong");
+        }
+    }
+    Ok(done)
+}
+
+/// What `look` finds, for programs.
+fn look_json(offer: &Offer, desk: &Desk) -> Result<String> {
+    let mut packages = Vec::new();
+    for p in &offer.packages {
+        let brings = Brings::of(&desk.system.contents(&p.path)?);
+        let words = |root: bool| -> Vec<&str> {
+            brings.findings.iter().filter(|f| f.root == root).map(|f| f.words.as_str()).collect()
+        };
+        packages.push(json!({
+            "name": p.meta.name, "version": p.meta.version, "sha256": p.sha256, "proof": p.level,
+            "as_root": words(true), "in_your_session": words(false), "apps": brings.apps,
+            "commands": brings.commands, "script": brings.script,
+        }));
+    }
+    let signer = offer.signer.as_ref().map(|s| json!({"fingerprint": s.fingerprint, "name": s.name}));
+    let out = json!({
+        "repo": offer.repo.full_name, "tag": offer.tag, "signer": signer, "why_unsigned": offer.unsigned,
+        "packages": packages,
+    });
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
+/// Waits until a repository has a newer release, and says meanwhile what is happening. If there is one already, but
+/// a workflow runs for an even newer tag, it waits for that.
+fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
+    let start = Instant::now();
+    let have = f.packages.iter().find_map(|p| desk.system.installed(p).ok().flatten()).unwrap_or_default();
+    ensure!(
+        !have.is_empty(),
+        "nothing of {0} is installed, so there is nothing to update: tagalong add https://{0}",
+        f.repo
+    );
+    let first = desk.newer(f)?.map(|(new, _)| new);
+    let than = first.as_deref().unwrap_or(upstream(&have)).to_string();
+    let newer = |tag: &str| desk.system.newer(tag_version(tag), &than).unwrap_or(false);
+    let (mut said, mut failed, mut next, mut quiet) = (String::new(), None, Instant::now(), false);
+    loop {
+        // GitHub counts this question, so it is asked less often than whether there is a release
+        if Instant::now() >= next {
+            next = Instant::now() + Duration::from_secs(60);
+            // right after a push, it may not know the new tag yet
+            let soon = Instant::now() + Duration::from_secs(15);
+            let building = desk.forge.building(&f.repo, &newer).unwrap_or_else(|e| {
+                complain(&e.context(format!("what runs for {} can't be seen", f.repo)));
+                Building::Unknown
+            });
+            let now = match building {
+                Building::Failed(tag, page) if failed.as_ref() == Some(&page) => {
+                    bail!("there won't be a release of {} {tag}, because a workflow failed: {page}", f.repo)
+                }
+                Building::Failed(tag, page) => {
+                    (failed, next) = (Some(page), soon);
+                    format!("{} {tag}: a workflow failed. Looking whether there is a newer tag", f.repo)
+                }
+                Building::Running(tag, name) => format!("{} {tag}: {} is running", f.repo, plain(&name)),
+                Building::Done(tag) => format!(
+                    "{0} {tag}: it's built, and not published yet. If it waits for your signature: tagalong sign \
+                     https://{0} {tag}",
+                    f.repo
+                ),
+                Building::Unknown if first.is_some() => return Ok(()),
+                Building::Nothing if first.is_some() && quiet => return Ok(()),
+                Building::Nothing if first.is_some() => {
+                    (quiet, next) = (true, soon);
+                    format!("{} {than} is there. Looking whether a newer one is on its way", f.repo)
+                }
+                Building::Nothing if start.elapsed() > Duration::from_secs(180) => {
+                    bail!("{} has nothing newer than {than}, and nothing runs for a newer tag", f.repo)
+                }
+                Building::Unknown | Building::Nothing => format!("{}: waiting for something newer than {than}", f.repo),
+            };
+            if now != said {
+                println!("{now}");
+                said = now;
+            }
+        }
+        ensure!(start.elapsed() < most, "{} still has no newer release after {} minutes", f.repo, most.as_secs() / 60);
+        std::thread::sleep(Duration::from_secs(5));
+        if desk.newer(f)?.is_some_and(|(new, _)| first.as_ref() != Some(&new)) {
+            return Ok(());
+        }
+    }
+}
+
+fn tell(title: &str, text: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=tagalong", "--icon=system-software-update", "--hint=boolean:suppress-sound:true"])
+        .args([title, text])
+        .status();
+}
+
+/// Why nothing that this key signed is installed any more.
+fn given_up(repo: &str, revoked: &Revoked) -> String {
+    let (day, why) = (revoked.day(), revoked.why);
+    format!(
+        "its maintainer revoked the key you trust for it on {day}: {why}. If they have a new one, compare it with \
+             their website, and add the repository again: tagalong add https://{repo}"
+    )
+}
+
+impl Session<'_> {
+    /// The keys you trust for the owner of this repository, by their fingerprints. They are renewed first, so that
+    /// one that was revoked meanwhile doesn't count here either.
+    pub fn known_keys(&self, repo: &str) -> Vec<(String, String)> {
+        let owner = forges::owner(repo);
+        let mut ids: Vec<&str> = self.store.trusted(&owner).iter().map(|(_, k)| *k).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().filter_map(|id| Some((id.to_string(), self.renew(repo, &owner, id).ok()?.armored))).collect()
+    }
+
+    /// The key as it is now, with what its owner changed since. Keeps it.
+    fn renew(&self, repo: &str, account: &str, id: &str) -> Result<Fresh> {
+        let kept = self.store.key(id)?;
+        let fresh = self.desk.fresh(repo, account, id, &kept)?;
+        if fresh.armored != kept {
+            self.store.keep_key(id, &fresh.armored)?;
+        }
+        Ok(fresh)
+    }
+
+    pub fn look(&self, repo: &str, packages: &[String], json: bool) -> Result<u8> {
+        let name = repo_name(repo)?;
+        let known: Vec<String> = self.known_keys(&name).into_iter().map(|(_, key)| key).collect();
+        let offer = self.desk.offer(&name, &Ask { packages, known: &known, ..Ask::default() })?;
+        if json {
+            println!("{}", look_json(&offer, &self.desk)?);
+            return Ok(0);
+        }
+        println!("{} {}", offer.repo.full_name, offer.tag);
+        for p in &offer.packages {
+            println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
+            let brings = Brings::of(&self.desk.system.contents(&p.path)?);
+            show_all(&brings);
+            if !brings.script.is_empty() {
+                println!("    The script:");
+                for line in brings.script.lines() {
+                    println!("    │ {}", plain(line));
+                }
+            }
+        }
+        if !offer.unsigned.is_empty() {
+            println!("  ⚠ Not signed: {}", offer.unsigned);
+        }
+        Ok(0)
+    }
+
+    pub fn add(&mut self, repo: &str, new: &New) -> Result<u8> {
+        let name = repo_name(repo)?;
+        let mut known = self.known_keys(&name);
+        let key = match &new.key {
+            Some(file) if std::path::Path::new(file).is_file() => {
+                let found = key_in(&std::fs::read_to_string(file)?).with_context(|| file.clone())?;
+                known.push((found.fingerprint.clone(), found.armored));
+                Some(found.fingerprint)
+            }
+            other => other.as_deref().map(tidy_fingerprint).transpose()?,
+        };
+        let armored: Vec<String> = known.iter().map(|(_, key)| key.clone()).collect();
+        let ask_for =
+            Ask { signer: new.signer.as_deref(), key: key.as_deref(), packages: &new.packages, known: &armored };
+        let offer = self.desk.offer(&name, &ask_for)?;
+        println!("{} {}", offer.repo.full_name, offer.tag);
+        for p in &offer.packages {
+            println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
+            show(&self.desk, p);
+        }
+        let account = new.signer.clone().unwrap_or_else(|| offer.repo.owner.login.clone());
+        let mut in_account = false;
+        if let Some(by) = &offer.signer {
+            let fresh = self.desk.fresh(&offer.repo.full_name, &account, &by.fingerprint, &by.armored)?;
+            fresh.say_what_is_missing();
+            println!("  key {}\n      {}", spaced(&by.fingerprint), by.name);
+            if let Some(r) = keys::revoked(&fresh.armored, &by.fingerprint) {
+                ensure!(!r.all, "its maintainer revoked this key on {}: {}", r.day(), r.why);
+                println!("  ⚠ Its maintainer revoked this key on {}, after this release: {}", r.day(), r.why);
+            }
+            in_account = fresh.in_account == Some(true);
+        }
+        if !self.trust(&offer, new, key.is_some())? {
+            return Ok(1);
+        }
+        let followed = Followed {
+            repo: offer.repo.full_name.clone(),
+            id: offer.repo.id,
+            private: offer.repo.private,
+            packages: offer.packages.iter().map(|p| p.meta.name.clone()).collect(),
+            key: offer.signer.as_ref().map(|s| s.fingerprint.clone()),
+            signed_by: offer.signer.as_ref().map(|s| s.name.clone()),
+            account: in_account.then_some(account),
+            proof: if offer.signer.is_some() { offer.level() } else { Level::Checksum },
+        };
+        self.store.put(followed, offer.signer.as_ref().map(|s| s.armored.as_str()))?;
+        println!("Following {}.", offer.repo.full_name);
+        let packages = self.desk.only_newer(offer.packages, &offer.tag)?;
+        if packages.is_empty() || new.no_install {
+            return Ok(0);
+        }
+        Ok(u8::from(!install(&packages, &self.desk, true)?))
+    }
+
+    /// Whether the key of a new repository may be trusted, or that it has none. Asks, where nobody has said so yet.
+    fn trust(&self, offer: &Offer, new: &New, key_given: bool) -> Result<bool> {
+        let before = self.store.get(&offer.repo.full_name).and_then(|f| f.key.clone());
+        let Some(by) = &offer.signer else {
+            let why = &offer.unsigned;
+            ensure!(!key_given, "it can't be checked with that key: {why}");
+            ensure!(before.is_none(), "{why}, but you trust a key for it. Remove it first if that's right");
+            ensure!(
+                new.allow_unsigned,
+                "{why}. Whoever gets into the maintainer's account could replace it. To accept that for this \
+                 repository: --allow-unsigned"
+            );
+            println!("  ⚠ Not signed: {why}");
+            return Ok(true);
+        };
+        let known = before.as_deref() == Some(by.fingerprint.as_str());
+        // Whose repository it is counts, and not who signed: anybody can copy a signed tag into theirs.
+        let trusted = self.store.trusted(&offer.repo.owner.login);
+        let same: Vec<&str> = trusted.iter().filter(|(_, k)| *k == by.fingerprint).map(|(repo, _)| *repo).collect();
+        if let Some(old) = before.filter(|_| !known) {
+            let revoked = self.store.key(&old).ok().and_then(|key| keys::revoked(&key, &old));
+            let revoked = revoked.map(|r| format!(". They revoked it on {}: {}", r.day(), r.why)).unwrap_or_default();
+            println!("  ⚠ Until now you trusted another key for it: {}{revoked}", spaced(&old));
+        } else if !known && !same.is_empty() {
+            println!("  You trust this key already, for {}.", same.join(" and "));
+        } else if !known && !trusted.is_empty() {
+            println!("  ⚠ For {} you trust another key.", trusted[0].0);
+        }
+        if key_given || known || !same.is_empty() {
+            return Ok(true);
+        }
+        println!(
+            "  {} says this key is the maintainer's. Compare it with their website if you can.",
+            self.desk.forge.name(&offer.repo.full_name)
+        );
+        ask("Trust this key for this repository from now on?", "give the key with --key")
+    }
+
+    pub fn check(&self, notify: bool, json: bool) -> Result<u8> {
+        let (mut found, mut rows, mut failed, mut turned_away) = (Vec::new(), Vec::new(), false, Vec::new());
+        for f in &self.store.repos {
+            match self.desk.newer(f) {
+                Ok(None) => {}
+                Ok(Some((new, have))) => {
+                    if !json {
+                        println!("{} {} -> {new}", f.repo, upstream(&have));
+                    }
+                    rows.push(json!({"repo": f.repo, "installed": upstream(&have), "newest": new}));
+                    found.push(format!("{} {new}", f.repo.rsplit('/').next().unwrap_or(&f.repo)));
+                }
+                Err(e) => {
+                    failed = true;
+                    if let Some(why) = e.downcast_ref::<SignIn>().map(SignIn::to_string) {
+                        turned_away.push(why);
+                    }
+                    complain(&e.context(f.repo.clone()));
+                }
+            }
+        }
+        let revoked = self.revoked_since();
+        for (f, r, _) in &revoked {
+            let more = "What you installed since then may not be theirs: ask them";
+            complain(&anyhow!("{}: {}. {more}", f.repo, given_up(&f.repo, r)));
+            failed = true;
+        }
+        if notify && !found.is_empty() {
+            tell("New releases", &format!("{}\nInstall with: tagalong update", found.join(", ")));
+        }
+        turned_away.dedup();
+        if notify && !turned_away.is_empty() {
+            // otherwise there would just be no updates any more
+            tell("Private repositories can't be checked", &turned_away.join("\n"));
+        }
+        let news: Vec<&str> = revoked.iter().filter(|(.., new)| *new).map(|(f, ..)| f.repo.as_str()).collect();
+        if notify && !news.is_empty() {
+            let text = format!("{}\nSomebody else may have it. Run tagalong check for more.", news.join(", "));
+            tell("A maintainer revoked their key", &text);
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else if self.store.repos.is_empty() {
+            println!("{NOTHING}");
+        } else if found.is_empty() && !failed {
+            println!("Everything you follow is up to date.");
+        }
+        Ok(match (failed, found.is_empty()) {
+            (true, _) => 1,
+            (false, true) => 0,
+            (false, false) => UPDATES,
+        })
+    }
+
+    /// Repositories whose key was given up because somebody else may have it, and whether that is news.
+    pub fn revoked_since(&self) -> Vec<(&Followed, Revoked, bool)> {
+        let mut seen: HashMap<&str, Option<(Revoked, bool)>> = HashMap::new();
+        let mut out = Vec::new();
+        for f in &self.store.repos {
+            let Some(id) = f.key.as_deref() else { continue };
+            let found = seen.entry(id).or_insert_with(|| {
+                let kept = self.store.key(id).ok()?;
+                let before = keys::revoked(&kept, id).is_some();
+                // Who can't be asked today is asked tomorrow
+                let now = self.renew(&f.repo, &f.account(), id).map_or(kept, |fresh| fresh.armored);
+                Some((keys::revoked(&now, id).filter(|r| r.all)?, !before))
+            });
+            if let Some((revoked, new)) = found {
+                out.push((f, revoked.clone(), *new));
+            }
+        }
+        out
+    }
+
+    pub fn update(&mut self, repos: &[String], dry_run: bool, wait: Option<u64>) -> Result<u8> {
+        let named = repos.iter().map(|r| self.store.find(r)).collect::<Result<Vec<_>>>()?;
+        if let Some(minutes) = wait {
+            for f in &named {
+                wait_for(&self.desk, f, Duration::from_secs(60 * minutes))?;
+            }
+        }
+        let these: Vec<Followed> = match named[..] {
+            [] => self.store.repos.clone(),
+            _ => named.into_iter().cloned().collect(),
+        };
+        let (mut all, mut failed) = (Vec::new(), false);
+        for f in &these {
+            match self.update_one(f, dry_run) {
+                Ok(new) => all.extend(new),
+                Err(e) => {
+                    complain(&e.context(format!("{} is left as it is", f.repo)));
+                    failed = true;
+                }
+            }
+        }
+        if all.is_empty() {
+            if !failed {
+                println!("Everything you follow is up to date.");
+            }
+        } else if dry_run {
+            println!("Checked, not installed.");
+        } else if !install(&all, &self.desk, false)? {
+            failed = true;
+        }
+        Ok(u8::from(failed))
+    }
+
+    /// The checked packages of a newer release, if there is one and you want it.
+    pub fn update_one(&mut self, f: &Followed, dry_run: bool) -> Result<Vec<Checked>> {
+        if self.desk.newer(f)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let fresh = f.key.as_deref().map(|id| self.renew(&f.repo, &f.account(), id)).transpose()?;
+        let key = fresh.as_ref().map(|k| k.armored.as_str()).unwrap_or_default();
+        let new = self.desk.update(f, key).map_err(|e| {
+            let revoked = f.key.as_deref().and_then(|id| keys::revoked(key, id));
+            revoked.map_or(e, |r| anyhow!(given_up(&f.repo, &r)))
+        })?;
+        let mut more = false;
+        for p in &new {
+            println!("{} {}: {}", p.meta.name, p.meta.version, p.level.words());
+            more |= show(&self.desk, p);
+        }
+        let Some(fresh) = fresh.filter(|_| !new.is_empty()) else {
+            return self.agree(f, new, more, dry_run);
+        };
+        fresh.say_what_is_missing();
+        let mut account = f.account.clone();
+        match (fresh.in_account, &f.account) {
+            (Some(true), None) => account = Some(f.account()),
+            (Some(false), Some(gone)) => {
+                println!("  ⚠ The key isn't in the account of {gone} any more. If you don't know why, ask them first.");
+                more = true;
+                account = None; // asked once
+            }
+            _ => {}
+        }
+        let new = self.agree(f, new, more, dry_run)?;
+        if account != f.account && !dry_run {
+            self.store.put(Followed { account, ..f.clone() }, None)?;
+        }
+        Ok(new)
+    }
+
+    fn agree(&self, f: &Followed, new: Vec<Checked>, more: bool, dry_run: bool) -> Result<Vec<Checked>> {
+        if more && !dry_run {
+            let question = format!("{}: install it anyway?", f.repo);
+            ensure!(ask(&question, "run tagalong update yourself")?, "you didn't want what's new in it");
+        }
+        Ok(new)
+    }
+
+    pub fn list(&self, json: bool) -> Result<u8> {
+        let mut rows = Vec::new();
+        for f in &self.store.repos {
+            let mut packages = Vec::new();
+            for p in &f.packages {
+                packages.push((p, self.desk.system.installed(p)?));
+            }
+            let revoked = f.key.as_deref().and_then(|id| keys::revoked(&self.store.key(id).ok()?, id));
+            if json {
+                let packages: Vec<_> = packages.iter().map(|(p, v)| json!({"name": p, "installed": v})).collect();
+                rows.push(json!({
+                    "repo": f.repo, "private": f.private, "packages": packages, "key": f.key,
+                    "signed_by": f.signed_by, "proof": f.proof, "revoked": revoked.map(|r| r.day()),
+                }));
+                continue;
+            }
+            println!("{}{}", f.repo, if f.private { " (private)" } else { "" });
+            for (p, version) in packages {
+                println!("  {p} {}", version.as_deref().unwrap_or("(not installed)"));
+            }
+            match &f.key {
+                Some(key) => {
+                    let by = f.signed_by.as_deref().unwrap_or_default();
+                    println!("  {}\n  {} {by}", f.proof.words(), spaced(key));
+                }
+                None => println!("  ⚠ not signed, you allowed that"),
+            }
+            if let Some(r) = revoked {
+                println!("  ⚠ the key was revoked on {}: {}", r.day(), r.why);
+            }
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else if self.store.repos.is_empty() {
+            println!("{NOTHING}");
+        }
+        Ok(0)
+    }
+
+    pub fn remove(&mut self, repo: &str) -> Result<u8> {
+        let name = self.store.find(repo)?.repo.clone();
+        self.store.remove(&name)?;
+        println!("{name} isn't followed any more. Its packages are still installed.");
+        Ok(0)
+    }
+}

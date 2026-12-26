@@ -15,8 +15,6 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey};
-use pgp::types::{KeyDetails, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Sha1;
@@ -27,6 +25,7 @@ use sigstore_verify::{VerificationPolicy, verify};
 
 use crate::forges::split;
 use crate::github::{Forge, GitHub, Repo, TagRef};
+use crate::keys::{Signer, who_signed_file};
 
 const RELEASED_BY: &str = "https://dotcom.releases.github.com";
 const ACTIONS: &str = "https://token.actions.githubusercontent.com";
@@ -88,14 +87,6 @@ impl Trust {
     }
 }
 
-/// A key that signed a tag.
-#[derive(Debug, Clone)]
-pub struct Signer {
-    pub fingerprint: String,
-    pub name: String,
-    pub armored: String,
-}
-
 #[derive(Debug)]
 pub enum TagCheck {
     Signed {
@@ -105,108 +96,6 @@ pub enum TagCheck {
     },
     /// Why there is no signature that can be checked. Not a wrong one: that is an error.
     Unsigned(String),
-}
-
-fn fingerprint(key: &impl KeyDetails) -> String {
-    key.fingerprint().to_string().to_uppercase()
-}
-
-pub fn tidy_fingerprint(text: &str) -> Result<String> {
-    let hex: String = text.chars().filter(|c| !c.is_whitespace() && *c != ':').collect::<String>().to_uppercase();
-    let hex = hex.strip_prefix("0X").unwrap_or(&hex).to_string();
-    ensure!(
-        hex.len() >= 40 && hex.chars().all(|c| c.is_ascii_hexdigit()),
-        "a key's fingerprint has at least 40 digits (gpg --fingerprint shows it); a short ID can be faked"
-    );
-    Ok(hex)
-}
-
-/// The key in a file, as its maintainer publishes it.
-pub fn key_in(armored: &str) -> Result<Signer> {
-    let (mut keys, _) =
-        SignedPublicKey::from_armor_many(armored.as_bytes()).context("there is no OpenPGP key in it")?;
-    let key = keys.next().context("there is no OpenPGP key in it")??;
-    ensure!(keys.next().is_none(), "there is more than one key in it");
-    key.verify_bindings()?;
-    let name = key.details.users.first().map(|u| String::from_utf8_lossy(u.id.id()).into_owned());
-    Ok(Signer {
-        fingerprint: fingerprint(&key.primary_key),
-        name: name.unwrap_or_default(),
-        armored: key.to_armored_string(None.into())?,
-    })
-}
-
-trait Signed {
-    fn by(&self, key: &impl VerifyingKey) -> bool;
-}
-
-impl Signed for CleartextSignedMessage {
-    fn by(&self, key: &impl VerifyingKey) -> bool {
-        self.verify(key).is_ok()
-    }
-}
-
-/// Something, and the signature that belongs to it.
-struct Beside<'a>(&'a [u8], DetachedSignature);
-
-impl Signed for Beside<'_> {
-    fn by(&self, key: &impl VerifyingKey) -> bool {
-        self.1.verify(key, self.0).is_ok()
-    }
-}
-
-/// Who signed a file, from the signature next to it (`gpg --detach-sign`, with or without `--armor`).
-pub fn who_signed_file(data: &[u8], signature: &[u8], keys: &str) -> Result<Option<Signer>> {
-    let (signature, _) = DetachedSignature::from_reader_single(signature).context("it isn't an OpenPGP signature")?;
-    who_signed(&Beside(data, signature), keys)
-}
-
-/// The text inside of `gpg --clearsign`, and who signed it.
-pub fn who_signed_text(text: &str, keys: &str) -> Result<(String, Option<Signer>)> {
-    let (message, _) = CleartextSignedMessage::from_string(text).context("it isn't an OpenPGP signature")?;
-    let by = who_signed(&message, keys)?;
-    Ok((message.signed_text(), by))
-}
-
-/// Which key a signature says it is by. Good for a message, and for nothing else.
-pub fn claimed_key(signature: &[u8]) -> Option<String> {
-    let of = |s: &pgp::packet::Signature| {
-        let long = s.issuer_fingerprint().first().map(|f| f.to_string());
-        long.or_else(|| s.issuer_key_id().first().map(|id| id.to_string())).map(|id| id.to_uppercase())
-    };
-    if let Ok((beside, _)) = DetachedSignature::from_reader_single(signature) {
-        return of(&beside.signature);
-    }
-    let (message, _) = CleartextSignedMessage::from_string(std::str::from_utf8(signature).ok()?).ok()?;
-    message.signatures().first().and_then(of)
-}
-
-/// Which of the keys signed it. Subkeys count for their key, if it vouches for them.
-fn who_signed(signed: &impl Signed, keys: &str) -> Result<Option<Signer>> {
-    // An account without keys has a block with only a note in it.
-    let Ok((keys, _)) = SignedPublicKey::from_armor_many(keys.as_bytes()) else { return Ok(None) };
-    for key in keys {
-        let Ok(key) = key else { continue };
-        if key.verify_bindings().is_err() {
-            continue;
-        }
-        let by_subkey = key
-            .public_subkeys
-            .iter()
-            .any(|sub| sub.signatures.iter().any(|s| s.key_flags().sign()) && signed.by(&sub.key));
-        if !by_subkey && !signed.by(&key.primary_key) {
-            continue;
-        }
-        let id = fingerprint(&key.primary_key);
-        ensure!(key.details.revocation_signatures.is_empty(), "it is signed with key {id}, which was revoked");
-        let name = key.details.users.first().map(|u| String::from_utf8_lossy(u.id.id()).into_owned());
-        return Ok(Some(Signer {
-            fingerprint: id,
-            name: name.unwrap_or_default(),
-            armored: key.to_armored_string(None.into())?,
-        }));
-    }
-    Ok(None)
 }
 
 /// Reads a tag and checks its signature against `keys` (armored). With a pinned key, only that one counts.
@@ -239,9 +128,8 @@ pub fn check_tag(name: &str, tag: &TagRef, keys: &str, pinned: Option<&str>) -> 
     };
     ensure!(id == tag.sha, "the tag {name} isn't what its ID says");
 
-    let (signature, _) = DetachedSignature::from_string(&tag.signature)
-        .with_context(|| format!("the signature of the tag {name} can't be read"))?;
-    let by = who_signed(&Beside(tag.text.as_bytes(), signature), keys).with_context(|| format!("the tag {name}"))?;
+    let by = who_signed_file(tag.text.as_bytes(), tag.signature.as_bytes(), keys);
+    let by = by.with_context(|| format!("the tag {name}"))?;
     let Some(by) = by else {
         match pinned {
             Some(key) => bail!("the tag {name} isn't signed with the key you trust for this repository ({key})"),

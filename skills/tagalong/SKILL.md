@@ -8,6 +8,11 @@ description: Publish a project's packages in its releases so that tagalong can i
 `tagalong` follows repositories, checks who signed their releases, and hands the packages to pacman, apt, dnf or
 zypper. `tagalong --help` has every command.
 
+What it expects of a repository is written down here. Read it before you set one up or change its release workflow, and
+when tagalong refuses a release (it has a table of messages):
+
+https://github.com/shanefagan/tagalong/blob/main/docs/your-repository.md
+
 ## What you don't decide
 
 These are the person's decisions. Say what is needed and why, and let them do it.
@@ -18,11 +23,11 @@ These are the person's decisions. Say what is needed and why, and let them do it
 - **The password.** Installing needs root, so `tagalong update` asks for a password. If you have no terminal in which
   the person can type it, do everything up to there and give them the command.
 - **Their signing key.** It stays on their computer. Never put it into a workflow, a secret or a file. If signing asks
-  for a passphrase, that is theirs too.
+  for a passphrase, that is theirs too. Making a key, revoking or replacing one is up to them.
 - **A release.** Push a tag only when they asked for a release. Nothing can be changed in an immutable one afterwards.
 
-If `tagalong` says that a key has changed or that a file isn't the one that was uploaded, stop and tell them. That is
-what it is for.
+If `tagalong` says that a key was revoked or has changed, or that a file isn't the one that was uploaded, stop and tell
+them. That is what it is for.
 
 ## Get a new version onto this computer
 
@@ -38,57 +43,20 @@ what it is for.
    the tag.
 5. `tagalong update owner/name` installs it. This is where the password comes.
 
-To see where things are: `tagalong list --json` (what is followed, what is installed), `tagalong check --json` (what
-has something newer), `tagalong look https://github.com/owner/name --json` (what the packages bring, and what of it runs as root). `check`
-ends with 10 if there is something newer. 1 is always an error or a no.
+To see where things are, `list --json` has what is followed and installed, and `check --json` what has something newer.
+`check` ends with 10 if anything has. 1 is always an error or a no.
 
 ## Set up a project
 
-It needs three things.
+1. Read [the guide](https://github.com/shanefagan/tagalong/blob/main/docs/your-repository.md). It has a workflow to copy.
+2. Find out how the project is built and where its version is. Make packages at least for the person's own distribution.
+3. Prefer that GitHub builds them, with `actions/attest-build-provenance` for every file, and that the workflow makes a
+   draft for `tagalong sign`. Anything else (a private repository, GitLab, Codeberg, built by hand) needs a list of
+   checksums that the person signs.
+4. Tell the person what only they can do: a key in their account, and immutable releases in the repository's settings.
+5. After the first release, `tagalong look https://github.com/owner/name --json` has to show their key as `signer`, and
+   `signed` or `build` as `proof` of every package. Then they add it with `tagalong add` and the same address.
 
-**Packages in the release.** At least one of `.pkg.tar.zst`, `.deb` and `.rpm`, for each kind of processor, with the
-usual names (`app-1.2.3-1-x86_64.pkg.tar.zst`, `app_1.2.3-1_amd64.deb`, `app-1.2.3-1.x86_64.rpm`). `makepkg`, `dpkg-deb`
-and `rpmbuild` make them, or nfpm makes all three from one file. Take the version from one place in the project, and
-let the workflow compare it with the tag.
-
-**A signature by the maintainer.** One of these:
-
-- *GitHub builds the packages:* tags are signed (`git tag -s`), and the workflow that runs for them ends with
-  `actions/attest-build-provenance` for all packages (`permissions:` `id-token: write`, `attestations: write`,
-  `contents: write`). A public repository doesn't need more. Better: the workflow makes a draft, and the maintainer runs
-  `tagalong sign`, so that each package has a signature that `gpg` alone can check. Every file in the draft needs the
-  build record for that.
-- *Anything else* (built by hand, a private repository, GitLab, Codeberg): the maintainer signs the list of checksums
-  on their computer, and both files go into the release:
-  `sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS; gpg --armor --detach-sign SHA256SUMS`
-
-The public key has to be in the maintainer's account (on GitHub: Settings, SSH and GPG keys).
-
-**A release that appears at once.** `gh release create v1.2.3 --verify-tag packages/*` uploads to a draft and then
-publishes it, so nobody gets half of it. Suggest immutable releases in the repository's settings; the person turns
-them on.
-
-A workflow that does all of it is tagalong's own:
-https://github.com/shanefagan/tagalong/blob/main/.github/workflows/release.yml. Copy its shape, and pin actions to
-commits as it does.
-
-Afterwards `tagalong look https://github.com/owner/name` says for each package how it is signed, and `tagalong add`
-with the same address follows it.
-The person runs the second one, since it asks about the key.
-
-## When it refuses
-
-| It says | It means |
-|---|---|
-| the tag … is only a name for a commit | `git tag -s`, not `git tag`; the next version repairs it |
-| … isn't in the maintainer's account | the public key isn't uploaded there, or another key signed |
-| the releases before were signed, or built from a commit | this one has less proof than the last: the workflow lost a step |
-| … has no … package for … | wrong names, or none for this distribution or processor |
-| nothing shows that … was built from … | `tagalong sign` found a file without a build record: the workflow has to attest every file it uploads |
-| … is older than what you have | the tag's version is lower than the installed package's |
-
-## Less rights for apps
-
-If [Blocker](https://github.com/shanefagan/blocker) is installed, `tagalong` ends with the sandbox Blocker has for a new
-app. For your own app, start from `blockerctl recommend APP_ID --draft`, correct it, and install it with the package as
-`/usr/share/blocker/apps/APP_ID.yaml`. Accepting it is up to the person.
+For an app, offer to ship a sandbox: if [Blocker](https://github.com/shanefagan/blocker) is installed, start from
+`blockerctl recommend APP_ID --draft`, correct it, and install it with the package as
+`/usr/share/blocker/apps/APP_ID.yaml`.

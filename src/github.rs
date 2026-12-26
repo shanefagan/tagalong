@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -99,6 +99,10 @@ pub trait Forge {
     fn attestations(&self, repo: &str, sha256: &str) -> Result<Vec<Value>>;
     /// The OpenPGP keys of an account on the server that has this repository.
     fn keys(&self, repo: &str, login: &str) -> Result<String>;
+    /// This key as the public server for keys has it.
+    fn key_server(&self, _id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Writes the file and returns its SHA-256.
     fn download(&self, repo: &str, asset: &Asset, to: &mut dyn Write) -> Result<String>;
     /// What happens about the newest tag that `wanted` picks.
@@ -109,6 +113,26 @@ pub trait Forge {
 
 /// Where a server doesn't say how large a file is.
 const LARGEST: u64 = 4 << 30;
+
+/// An answer isn't larger than this, whatever server it is.
+const MOST: usize = 32 << 20;
+
+pub async fn body(mut answer: reqwest::Response) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(part) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
+        ensure!(out.len() + part.len() <= MOST, "the answer doesn't end");
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
+
+pub async fn text(answer: reqwest::Response) -> Result<String> {
+    Ok(String::from_utf8_lossy(&body(answer).await?).into_owned())
+}
+
+pub async fn json<T: DeserializeOwned>(answer: reqwest::Response) -> Result<T> {
+    Ok(serde_json::from_slice(&body(answer).await?)?)
+}
 
 /// GitHub wants to know who asks, and there is no token, or not any more. Only you can do something about it.
 #[derive(Debug)]
@@ -251,7 +275,7 @@ impl GitHub {
             let word = |key: &str| Some(answer.headers().get(key)?.to_str().ok()?.trim().to_string());
             let ends = word("github-authentication-token-expiration");
             let scopes = word("x-oauth-scopes").filter(|s| !s.is_empty());
-            let who: Owner = answer.json().await?;
+            let who: Owner = json(answer).await?;
             Ok(Token { login: who.login, ends: ends.map(|e| e.chars().take(10).collect()), scopes })
         })
     }
@@ -278,7 +302,7 @@ impl GitHub {
             let (left, again) = (number("x-ratelimit-remaining"), number("x-ratelimit-reset"));
             match status {
                 200 => Ok(Answer::Found(
-                    answer.json().await.with_context(|| format!("GitHub's answer about {repo}{path}"))?,
+                    json(answer).await.with_context(|| format!("GitHub's answer about {repo}{path}"))?,
                 )),
                 404 => Ok(Answer::Missing),
                 403 | 429 if left == Some(0) => bail!(used_up(again, token.is_some())),
@@ -492,7 +516,7 @@ impl Forge for GitHub {
         self.block_on(async {
             let answer = self.client.get(format!("{}/{login}.gpg", self.site)).send().await?;
             match answer.status().as_u16() {
-                200 => Ok(answer.text().await?),
+                200 => text(answer).await,
                 404 => Ok(String::new()), // an organisation has none
                 other => bail!("GitHub answered {other}"),
             }

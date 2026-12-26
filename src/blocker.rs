@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::words::plain_lines;
+
 /// `blockerctl recommend APP`, as JSON or as text. None without Blocker, or with one from before it could do this.
 fn ask(app: &str, json: bool) -> Option<(bool, String)> {
     let mut c = Command::new("blockerctl");
@@ -48,7 +50,7 @@ pub fn tell(apps: &[String], new: bool) {
     for app in apps {
         let Some(about) = about(app) else { continue };
         if let Some(words) = words(&about, new, || ask(app, false).filter(|(fine, _)| *fine).map(|(_, text)| text)) {
-            println!("\n{words}");
+            println!("\n{}", plain_lines(&words));
         }
     }
 }

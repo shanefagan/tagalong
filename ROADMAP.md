@@ -23,7 +23,7 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 
 - [x] GitLab, Codeberg and other Forgejo servers, for signed files
 - [ ] Private projects there: `tagalong login https://gitlab.com/owner`
-- [ ] A key that has expired: say so, and what to do. Today its signatures count as before
+- [x] Keys that change: renewed, ended, with new subkeys, replaced or revoked
 - [ ] A maintainer who changes to a new key: accept it in one step if the old key signed the new one
 - [x] `tagalong sign`: a signature on each package and on the list of checksums, made on the maintainer's computer
 - [ ] The first releases of tagalong and Blocker that have them
@@ -39,8 +39,31 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 - [ ] A changelog in the repository; until now the notes are only in the tags
 - [ ] The stable parts written down, with a test that notices when one changes
 - [ ] Man page, and completions for fish, bash and zsh
-- [ ] `SECURITY.md`: what counts as a hole, and where to report it
+- [x] `SECURITY.md`: what counts as a hole, and where to report it
+- [x] [What tagalong expects of a repository](docs/your-repository.md), for people and for agents
+- [x] A review of everything, for security, sense and style ([what it found](#the-review-of-december-2026))
+- [ ] Another one by somebody who didn't write it, before 1.0
+- [ ] CI that compares the dependencies with the known vulnerabilities (none on 2026-12-26, by hand)
 - [ ] The dependencies that Dependabot wants to update. Those that check signatures by hand, with a look at what changed
+
+## The review of December 2026
+
+Fixed in 0.3.0:
+
+- A key that its owner revoked went on counting, because tagalong never looked at it again. This was the worst one.
+- Signatures with SHA-1 were accepted. They can be forged.
+- Keys that somebody else had signed too were ignored, and so were subkeys added after you accepted the key.
+- A key's name, a tag or the name of a file could have commands for the terminal in it, and so change what you see
+  when you are asked whether to trust something.
+- A package could hide that its service runs as root, by writing `User=` where systemd doesn't look, and polkit rules by
+  writing them in an unusual way. Files in more than a dozen other places where they act by themselves are named now.
+- For an update, a package was opened before it was clear that it proves less than the one before.
+- A server could send an answer without an end.
+- `box64` for ARM was offered on a PC, since `x64` is in its name.
+
+Looked at, and fine: which commit and workflow a build record has to be from, names of files and what reaches a shell,
+the way from your files to root, tokens and where they are sent, going back to older versions, and the 354
+dependencies, of which none has a known vulnerability.
 
 ## After 1.0
 
