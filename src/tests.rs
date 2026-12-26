@@ -819,7 +819,7 @@ fn internet(token: Option<&str>) -> (Net, GitHub) {
             _ => none(404),
         }
     });
-    let site = serve("site", &heard, |path, _| match path {
+    let site = serve("site", &heard, |path, _| match path.split('?').next().unwrap() {
         "/me/open/releases/latest" => (302, "location: /me/open/releases/tag/v1\r\n".into(), String::new()),
         "/me/open/releases/tag/v1" => (200, String::new(), String::new()),
         _ => (404, String::new(), String::new()),
@@ -835,6 +835,8 @@ fn a_token_is_used_for_its_owners_private_repositories_only() {
     assert_eq!(github.latest_tag("me/open").unwrap().as_deref(), Some("v1"));
     let site = ["site /me/open/releases/latest -", "site /me/open/releases/tag/v1 -"];
     assert_eq!(net.heard(), [&["api /repos/me/open -"][..], &site].concat());
+    assert_eq!(github.latest_tag("me/open").unwrap().as_deref(), Some("v1"));
+    assert!(net.heard()[0].contains("/latest?look="), "the same question has the same answer for a while");
 
     assert!(github.repo("me/secret").unwrap().private);
     assert_eq!(github.latest_tag("me/secret").unwrap().as_deref(), Some("v2"));

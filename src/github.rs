@@ -137,7 +137,9 @@ pub struct GitHub {
     private: RefCell<HashSet<String>>,
     /// Whether something that a workflow ran for is a tag, by repository and name.
     tags: RefCell<HashMap<(String, String), bool>>,
-    looks: Cell<u32>,
+    looks: Cell<u64>,
+    /// Whose newest release was looked up already.
+    seen: RefCell<HashSet<String>>,
 }
 
 /// What GitHub knows about a token.
@@ -179,6 +181,7 @@ impl GitHub {
             private,
             tags,
             looks: Cell::new(0),
+            seen: RefCell::default(),
         })
     }
 
@@ -301,6 +304,13 @@ impl GitHub {
         .with_context(|| format!("{} can't be downloaded", asset.name))
     }
 
+    /// Without a token, GitHub gives the same answer to the same question for a minute or two. So where a new one is
+    /// wanted, the question has to be another one.
+    fn another(&self) -> u64 {
+        self.looks.set(self.looks.get() + 1);
+        seconds() + self.looks.get()
+    }
+
     fn is_tag(&self, repo: &str, name: &str) -> Result<bool> {
         let key = (repo.to_string(), name.to_string());
         if let Some(known) = self.tags.borrow().get(&key) {
@@ -334,10 +344,13 @@ fn owner(repo: &str) -> &str {
     repo.split('/').next().unwrap_or(repo)
 }
 
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// GitHub counts what comes from one internet connection, for public repositories too.
 fn used_up(again: Option<u64>, token: bool) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let wait = match again.map(|t| t.saturating_sub(now).div_ceil(60)) {
+    let wait = match again.map(|t| t.saturating_sub(seconds()).div_ceil(60)) {
         None => "later".to_string(),
         Some(0 | 1) => "in a minute".to_string(),
         Some(n) => format!("in {n} minutes"),
@@ -385,7 +398,10 @@ impl Forge for GitHub {
             return Ok(self.latest(repo)?.map(|r| r.tag_name));
         }
         let (status, address) = self.block_on(async {
-            let page = format!("{}/{repo}/releases/latest", self.site);
+            let mut page = format!("{}/{repo}/releases/latest", self.site);
+            if !self.seen.borrow_mut().insert(repo.to_string()) {
+                page = format!("{page}?look={}", self.another()); // somebody is waiting for the next one
+            }
             let answer = self.client.head(page).send().await.context("GitHub can't be reached")?;
             anyhow::Ok((answer.status().as_u16(), answer.url().to_string()))
         })?;
@@ -504,9 +520,7 @@ impl Forge for GitHub {
             conclusion: Option<String>,
             html_url: String,
         }
-        // Without a token, GitHub gives the same answer for a minute. Another question gets a new one.
-        self.looks.set(self.looks.get() + 1);
-        let page = format!("/actions/runs?event=push&per_page={}", 30 + self.looks.get() % 60);
+        let page = format!("/actions/runs?event=push&per_page={}", 30 + self.another() % 60);
         let Answer::Found(Runs { workflow_runs: runs }) = self.api(repo, &page)? else {
             return Ok(Building::Unknown);
         };
