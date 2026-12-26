@@ -34,6 +34,7 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 
 **The rest**
 
+- [ ] A changelog in the repository; until now the notes are only in the tags
 - [ ] The stable parts written down, with a test that notices when one changes
 - [ ] Man page, and completions for fish, bash and zsh
 - [ ] `SECURITY.md`: what counts as a hole, and where to report it
