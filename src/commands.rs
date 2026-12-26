@@ -8,12 +8,13 @@ use serde_json::json;
 
 use crate::brings::{Brings, Finding};
 use crate::follow::{self, Ask, Checked, Desk, Fresh, Offer, repo_name};
-use crate::github::{Building, SignIn};
+use crate::github::{Building, Built, Commit, SignIn, short};
 use crate::keys::{self, Revoked, key_in, tidy_fingerprint};
 use crate::package::{hand_over, is_unfinished, series, tag_version, upstream};
 use crate::proof::Level;
-use crate::store::{Followed, Store};
-use crate::words::{plain, spaced};
+use crate::store::{Followed, Store, Trying};
+use crate::trial::Newest;
+use crate::words::{day, plain, spaced};
 use crate::{UPDATES, ask, blocker, complain, forges};
 
 pub struct Session<'a> {
@@ -152,14 +153,11 @@ fn look_json(offer: &Offer, desk: &Desk) -> Result<String> {
 /// a workflow runs for an even newer tag, it waits for that.
 fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
     let start = Instant::now();
-    let have = f.packages.iter().find_map(|p| desk.system.installed(p).ok().flatten()).unwrap_or_default();
-    ensure!(
-        !have.is_empty(),
-        "nothing of {0} is installed, so there is nothing to update: tagalong add https://{0}",
-        f.repo
-    );
+    let (_, than) = desk.have(f)?.with_context(|| {
+        format!("nothing of {0} is installed, so there is nothing to update: tagalong add https://{0}", f.repo)
+    })?;
     let first = desk.newer(f)?.map(|(new, _)| new);
-    let than = first.as_deref().unwrap_or(upstream(&have)).to_string();
+    let than = first.clone().unwrap_or(than);
     let newer = |tag: &str| desk.system.newer(tag_version(tag), &than).unwrap_or(false);
     let (mut said, mut failed, mut next, mut quiet) = (String::new(), None, Instant::now(), false);
     loop {
@@ -225,6 +223,11 @@ fn say_passed_over(offer: &Offer) {
         let (repo, series) = (&offer.repo.full_name, series(version));
         println!("    To stay with the older one: tagalong add https://{repo} --series {series}");
     }
+}
+
+/// A commit in one line.
+fn about(commit: &Commit) -> String {
+    format!("{} of {}: {}", commit.short(), day(commit.made()), plain(commit.subject()))
 }
 
 /// Why nothing that this key signed is installed any more.
@@ -342,10 +345,16 @@ impl Session<'_> {
             signed_by: offer.signer.as_ref().map(|s| s.name.clone()),
             account: in_account.then_some(account),
             proof: if offer.signer.is_some() { offer.level() } else { Level::Checksum },
+            trying: self.store.get(&offer.repo.full_name).and_then(|f| f.trying.clone()),
         };
+        let tried = self.desk.tried(&followed)?.is_some();
         self.store.put(followed, offer.signer.as_ref().map(|s| s.armored.as_str()))?;
         println!("Following {}.", offer.repo.full_name);
-        let packages = self.desk.only_newer(offer.packages, &offer.tag)?;
+        if tried {
+            println!("You have a build from between two releases. To go back to a release: tagalong try {repo} --back");
+            return Ok(0);
+        }
+        let packages = self.desk.only_newer(offer.packages, &offer.tag, None)?;
         if packages.is_empty() || new.no_install {
             return Ok(0);
         }
@@ -396,10 +405,13 @@ impl Session<'_> {
             match self.desk.newer(f) {
                 Ok(None) => {}
                 Ok(Some((new, have))) => {
+                    let tried = self.desk.tried(f)?.map(|t| t.commit.as_str());
                     if !json {
-                        println!("{} {} -> {new}", f.repo, upstream(&have));
+                        let have =
+                            tried.map_or_else(|| upstream(&have).to_string(), |c| format!("the build of {}", short(c)));
+                        println!("{} {have} -> {new}", f.repo);
                     }
-                    rows.push(json!({"repo": f.repo, "installed": upstream(&have), "newest": new}));
+                    rows.push(json!({"repo": f.repo, "installed": upstream(&have), "newest": new, "trying": tried}));
                     found.push(format!("{} {new}", f.repo.rsplit('/').next().unwrap_or(&f.repo)));
                 }
                 Err(e) => {
@@ -479,10 +491,15 @@ impl Session<'_> {
             [] => self.store.repos.clone(),
             _ => named.into_iter().cloned().collect(),
         };
-        let (mut all, mut failed) = (Vec::new(), false);
+        let (mut all, mut failed, mut over) = (Vec::new(), false, Vec::new());
         for f in &these {
             match self.update_one(f, dry_run) {
-                Ok(new) => all.extend(new),
+                Ok(new) => {
+                    if f.trying.is_some() && !new.is_empty() {
+                        over.push(&f.repo);
+                    }
+                    all.extend(new);
+                }
                 Err(e) => {
                     complain(&e.context(format!("{} is left as it is", f.repo)));
                     failed = true;
@@ -495,10 +512,141 @@ impl Session<'_> {
             }
         } else if dry_run {
             println!("Checked, not installed.");
-        } else if !install(&all, &self.desk, false)? {
+        } else if install(&all, &self.desk, false)? {
+            for repo in over {
+                self.store.try_out(repo, None)?;
+            }
+        } else {
             failed = true;
         }
         Ok(u8::from(failed))
+    }
+
+    /// Installs what was built from the newest commit that is signed.
+    pub fn try_out(&mut self, repo: &str, branch: Option<&str>, wait: Option<Duration>, dry_run: bool) -> Result<u8> {
+        let f = self.store.find(repo)?.clone();
+        let Some((newest, packages)) = self.trial(&f, branch, wait, dry_run)? else { return Ok(0) };
+        if dry_run {
+            println!("Checked, not installed.");
+            return Ok(0);
+        }
+        if !install(&packages, &self.desk, false)? {
+            return Ok(1);
+        }
+        self.store.try_out(&f.repo, self.desk.trying(&f, &newest.commit.sha, &newest.branch)?)?;
+        println!("The next release takes its place. To go back to the last one: tagalong try {repo} --back");
+        Ok(0)
+    }
+
+    /// The checked packages, if you don't have them already.
+    pub fn trial(
+        &self,
+        f: &Followed,
+        branch: Option<&str>,
+        wait: Option<Duration>,
+        dry_run: bool,
+    ) -> Result<Option<(Newest, Vec<Checked>)>> {
+        let key = self.key_now(f)?;
+        let newest = self.desk.newest_commit(f, &key, branch)?;
+        let commit = &newest.commit;
+        println!("{} {} {}", f.repo, newest.branch, about(commit));
+        match newest.passed_over {
+            0 => {}
+            1 => println!("  · one newer commit isn't signed with the key you trust, so it's left out"),
+            n => println!("  · {n} newer commits aren't signed with the key you trust, so they are left out"),
+        }
+        if self.desk.tried(f)?.is_some_and(|t| t.commit == commit.sha) {
+            println!("You have that already.");
+            return Ok(None);
+        }
+        let built = self.built(f, &newest, wait)?;
+        let packages = self.desk.unpack(f, &newest, &built.kept)?;
+        let mut more = false;
+        for p in &packages {
+            println!("  {} {}: not released, {}", p.meta.name, p.meta.version, p.level.words());
+            more |= show(&self.desk, p);
+            if let Some(have) = self.desk.system.installed(&p.meta.name)?
+                && self.desk.system.newer(&have, &p.meta.version)?
+            {
+                println!("    ⚠ that is older than the {have} you have");
+            }
+        }
+        if let Some(name) = &built.elsewhere {
+            println!("  ⚠ It wasn't built by GitHub alone, but also on somebody's own machine ({})", plain(name));
+            more = true;
+        }
+        Ok(Some((newest, self.agree(f, packages, more, dry_run)?)))
+    }
+
+    /// What the workflows made of a commit, once they are done.
+    fn built(&self, f: &Followed, newest: &Newest, wait: Option<Duration>) -> Result<Built> {
+        let (start, short, mut said) = (Instant::now(), newest.commit.short(), String::new());
+        loop {
+            let built = self.desk.forge.built(&f.repo, &newest.branch, &newest.commit.sha)?;
+            let now = match &built.state {
+                Building::Done(_) => return Ok(built),
+                Building::Failed(_, page) => bail!("there is nothing to try, because a workflow failed: {page}"),
+                Building::Running(_, name) => {
+                    let name = plain(name);
+                    ensure!(
+                        wait.is_some(),
+                        "{name} is still running for {short}. To wait for it: tagalong try https://{} --wait",
+                        f.repo
+                    );
+                    format!("  · {name} is running")
+                }
+                // right after a push, it may not have started
+                Building::Nothing | Building::Unknown => {
+                    ensure!(
+                        wait.is_some() && start.elapsed() < Duration::from_secs(90),
+                        "GitHub ran nothing for {short}. A workflow has to build the packages when something is pushed \
+                         to {}",
+                        newest.branch
+                    );
+                    "  · waiting for a workflow to start".into()
+                }
+            };
+            if now != said {
+                println!("{now}");
+                said = now;
+            }
+            let most = wait.unwrap_or_default();
+            ensure!(start.elapsed() < most, "{short} still isn't built after {} minutes", most.as_secs() / 60);
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    }
+
+    /// The key you trust for a repository, unless it was revoked.
+    fn key_now(&self, f: &Followed) -> Result<String> {
+        let id = f
+            .key
+            .as_deref()
+            .with_context(|| format!("you follow {} without a key, so nothing says whose commits those are", f.repo))?;
+        let fresh = self.renew(&f.repo, &f.account(), id)?;
+        fresh.say_what_is_missing();
+        match keys::revoked(&fresh.armored, id) {
+            Some(r) => bail!(given_up(&f.repo, &r)),
+            None => Ok(fresh.armored),
+        }
+    }
+
+    /// Goes back from what you tried to the newest release.
+    pub fn back(&mut self, repo: &str, dry_run: bool) -> Result<u8> {
+        let f = self.store.find(repo)?.clone();
+        ensure!(self.desk.tried(&f)?.is_some(), "what you have of {} is a release", f.repo);
+        let (packages, tag) = self.desk.newest_packages(&f, &self.key_now(&f)?, None)?;
+        println!("{} {tag}", f.repo);
+        for p in &packages {
+            println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
+        }
+        if dry_run {
+            println!("Checked, not installed.");
+        } else if install(&packages, &self.desk, false)? {
+            self.store.try_out(&f.repo, None)?;
+        } else {
+            return Ok(1);
+        }
+        Ok(0)
     }
 
     /// The checked packages of a newer release, if there is one and you want it.
@@ -554,17 +702,22 @@ impl Session<'_> {
                 packages.push((p, self.desk.system.installed(p)?));
             }
             let revoked = f.key.as_deref().and_then(|id| keys::revoked(&self.store.key(id).ok()?, id));
+            let tried = self.desk.tried(f)?;
             if json {
                 let packages: Vec<_> = packages.iter().map(|(p, v)| json!({"name": p, "installed": v})).collect();
                 rows.push(json!({
                     "repo": f.repo, "private": f.private, "packages": packages, "series": f.series, "key": f.key,
                     "signed_by": f.signed_by, "proof": f.proof, "revoked": revoked.map(|r| r.day()),
+                    "trying": tried.map(|t| &t.commit),
                 }));
                 continue;
             }
             println!("{}{}", f.repo, if f.private { " (private)" } else { "" });
             for (p, version) in packages {
                 println!("  {p} {}", version.as_deref().unwrap_or("(not installed)"));
+            }
+            if let Some(Trying { commit, branch, after, .. }) = tried {
+                println!("  not a release: built from {} on {branch}, after {after}", short(commit));
             }
             if let Some(series) = &f.series {
                 println!("  stays with {series}");

@@ -1,0 +1,12 @@
+[
+ {
+  "payload": "tree f52504393cfe4898246faa98c9c05d8ed609660f4e1c0ee1fd21f9ec34b99d36\nparent 8e33a673a6cf4c2598f9afaaba48267da4e3130a8f5fd697984a73ed9a49097c\nauthor Shane Fagan <shane@performativenonsense.com> 1798315027 +0000\ncommitter Shane Fagan <shane@performativenonsense.com> 1798315027 +0000\n\nTake the newest version, and not the last release\n\nWhat GitHub and GitLab call the latest release is often only the one that came\nout last. gitlab-runner had 19.5.6 there a moment after 19.7.0, and Node.js an\nalpha. Somebody with 2.0 never heard of 2.1 while 1.9.5 was the latest, and\nsomebody new got 1.9.5.\n\nNow the versions of the last releases are compared. On GitHub they come from\nits feed, which isn't counted; only a release that is chosen over the latest\none costs a question. Pre-releases, unfinished versions, tags without a\nrelease and tags of something else don't count.\n\n--series 1.9 stays with a version that still gets updates.\n",
+  "sha": "dc47904d9d820808101892b74f7fb4bce0aa060a51ba3d8a6e619c2ec893d6ab",
+  "signature": "-----BEGIN PGP SIGNATURE-----\n\niHUEABYKAB0WIQQ1G7H0KCHbF+gVCo9OKRZNAKhSAgUCazAcEwAKCRBOKRZNAKhS\nAsLcAP9hN+0HKhz+GMds0arT7AKtK/UR//XdLsGhahM/FFB38wEAn5Jw9c1LAaS4\nFGnOm/68vfcyZr0bBmav8mTe7p69UwM=\n=M7Id\n-----END PGP SIGNATURE-----"
+ },
+ {
+  "payload": "tree 5aede629fadb9d1ff32c923b6dd73980742996b3\nparent b6e673f3a0a6b6deeb9d37ca504edd503ee7afa1\nauthor Shane Fagan <shane@performativenonsense.com> 1798314034 +0000\ncommitter Shane Fagan <shane@performativenonsense.com> 1798314034 +0000\n\nReleases stop at a draft, to be signed\n",
+  "sha": "5402c247e343b5ad5f6bf1ea053a3d79249672d6",
+  "signature": "-----BEGIN PGP SIGNATURE-----\n\niHUEABYKAB0WIQQ1G7H0KCHbF+gVCo9OKRZNAKhSAgUCazAYMgAKCRBOKRZNAKhS\nAivYAP46bxEDSXFroBtdo3swTE9U+SDoKQ9YOJrlASSaANaPzwEAsNi9BpPSluxO\nQQuRlesxLPrExYsX44+kzPH9wwyPcQ0=\n=2pDf\n-----END PGP SIGNATURE-----"
+ }
+]

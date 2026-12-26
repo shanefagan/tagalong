@@ -24,7 +24,7 @@ use sigstore_verify::types::{Bundle, Sha256Hash};
 use sigstore_verify::{VerificationPolicy, verify};
 
 use crate::forges::split;
-use crate::github::{Forge, GitHub, Repo, TagRef};
+use crate::github::{Commit, Forge, GitHub, Repo, TagRef};
 use crate::keys::{Signer, who_signed_file};
 
 const RELEASED_BY: &str = "https://dotcom.releases.github.com";
@@ -98,6 +98,32 @@ pub enum TagCheck {
     Unsigned(String),
 }
 
+/// The ID that git gives to this text, of the same kind as another one. Since December 2026 a repository on GitHub can
+/// have either.
+fn id(kind: &str, text: &str, like: &str) -> String {
+    let object = format!("{kind} {}\0{text}", text.len());
+    match like.len() {
+        64 => hex::encode(Sha256::digest(object)),
+        _ => hex::encode(Sha1::digest(object)),
+    }
+}
+
+/// Who signed a commit, if it is by one of these keys (armored).
+pub fn check_commit(commit: &Commit, keys: &str) -> Result<Option<Signer>> {
+    if !commit.signature.starts_with("-----BEGIN PGP SIGNATURE-----") {
+        return Ok(None);
+    }
+    let short = commit.short();
+    // git keeps the signature at the end of the head, and each of its lines after the first starts with a space
+    let (head, words) = commit.text.split_once("\n\n").with_context(|| format!("the commit {short} has no head"))?;
+    let name = if commit.sha.len() == 64 { "gpgsig-sha256" } else { "gpgsig" };
+    let signature = commit.signature.trim_end().replace('\n', "\n ");
+    let id = id("commit", &format!("{head}\n{name} {signature}\n\n{words}"), &commit.sha);
+    ensure!(id == commit.sha, "the commit {short} isn't what its ID says");
+    who_signed_file(commit.text.as_bytes(), commit.signature.as_bytes(), keys)
+        .with_context(|| format!("the commit {short}"))
+}
+
 /// Reads a tag and checks its signature against `keys` (armored). With a pinned key, only that one counts.
 pub fn check_tag(name: &str, tag: &TagRef, keys: &str, pinned: Option<&str>) -> Result<TagCheck> {
     let tag = match tag {
@@ -119,13 +145,7 @@ pub fn check_tag(name: &str, tag: &TagRef, keys: &str, pinned: Option<&str>) -> 
             "the tag {name} is signed with something other than OpenPGP, which isn't supported yet"
         )));
     }
-    let object = format!("{}{}", tag.text, tag.signature);
-    let object = format!("tag {}\0{object}", object.len());
-    // Since December 2026 a repository on GitHub can have either.
-    let id = match tag.sha.len() {
-        64 => hex::encode(Sha256::digest(object)),
-        _ => hex::encode(Sha1::digest(object)),
-    };
+    let id = id("tag", &format!("{}{}", tag.text, tag.signature), &tag.sha);
     ensure!(id == tag.sha, "the tag {name} isn't what its ID says");
 
     let by = who_signed_file(tag.text.as_bytes(), tag.signature.as_bytes(), keys);

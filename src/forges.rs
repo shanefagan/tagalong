@@ -15,7 +15,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::follow::repo_name;
-use crate::github::{Asset, Building, Forge, GitHub, Owner, Release, Repo, TagRef, decoded, encoded, json, text};
+use crate::github::{
+    Asset, Building, Built, Commit, Forge, GitHub, Owner, Release, Repo, TagRef, decoded, encoded, json, text,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -189,7 +191,13 @@ impl Forge for Forges {
             Kind::Forgejo => self.json::<Repo>(host, &format!("/api/v1/repos/{path}"))?.ok_or_else(gone)?,
             Kind::GitLab => {
                 let p: Project = self.json(host, &Self::lab_path(path))?.ok_or_else(gone)?;
-                Repo { id: p.id, full_name: p.path_with_namespace, owner: Owner::default(), private: false }
+                Repo {
+                    id: p.id,
+                    full_name: p.path_with_namespace,
+                    owner: Owner::default(),
+                    private: false,
+                    default_branch: String::new(),
+                }
             }
         };
         let name = format!("{host}/{}", found.full_name);
@@ -298,5 +306,20 @@ impl Forge for Forges {
             (GITHUB, path) => self.github.building(path, wanted),
             _ => Ok(Building::Unknown),
         }
+    }
+
+    fn commits(&self, repo: &str, branch: &str) -> Result<Vec<Commit>> {
+        match split(repo) {
+            (GITHUB, path) => self.github.commits(path, branch),
+            (host, _) => bail!("only what GitHub's workflows built can be tried so far, and this is on {host}"),
+        }
+    }
+
+    fn built(&self, repo: &str, branch: &str, commit: &str) -> Result<Built> {
+        self.github.built(split(repo).1, branch, commit)
+    }
+
+    fn archive(&self, repo: &str, kept: &Asset, to: &mut dyn Write) -> Result<String> {
+        self.github.archive(split(repo).1, kept, to)
     }
 }

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::ask;
 use crate::follow::{Sums, is_sums, repo_name, signs};
 use crate::forges::{Forges, GITHUB, split};
-use crate::github::{Building, Forge, GitHub, Repo};
+use crate::github::{Building, Forge, GitHub, Repo, from_gh};
 use crate::keys;
 use crate::proof::{self, Level, TagCheck, Trust};
 use crate::store::cache_dir;
@@ -59,13 +59,6 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
     };
     ensure!(out.status.success(), "{name} couldn't do it");
     Ok(out.stdout)
-}
-
-/// The token that `gh` has, for questions that would otherwise be counted.
-fn token() -> Option<String> {
-    let out = Command::new("gh").args(["auth", "token"]).stderr(Stdio::null()).output().ok()?;
-    let token = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    (out.status.success() && !token.is_empty()).then_some(token)
 }
 
 impl Bench<'_> {
@@ -202,7 +195,7 @@ impl Bench<'_> {
 pub fn command(repo: &str, tag: &str, yes: bool) -> Result<u8> {
     let name = repo_name(repo)?;
     // gh is signed in here, and its token isn't counted together with everybody else's questions
-    let forges = Forges::new(GitHub::with_token(token())?);
+    let forges = Forges::new(GitHub::with_token(from_gh())?);
     let (cache, trust) = (cache_dir()?, OnceCell::new());
     let prove = |repo: &Repo, signed: &TagCheck, file: &str, sha256: &str| {
         if trust.get().is_none() {

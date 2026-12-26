@@ -126,6 +126,30 @@ impl Family {
         assets.iter().filter(|a| self.is_for(&a.name) && !other(&a.name.to_lowercase())).collect()
     }
 
+    /// How likely it is that something with this name has packages for this system; the likeliest is 0.
+    pub fn guess_at(self, name: &str, machine: &str) -> u8 {
+        let name = name.to_lowercase();
+        let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        let has = |any: &[&str]| any.iter().any(|w| words.contains(w));
+        let arm = has(&["arm", "arm64", "aarch64", "armv7", "armhf"]);
+        let intel = has(&["x86", "x64", "amd64"]);
+        let other = if machine == "aarch64" { intel && !arm } else { arm && !intel };
+        let of = |family| {
+            has(match family {
+                Self::Pacman => &["arch", "archlinux", "pacman"],
+                Self::Deb => &["deb", "debs", "debian", "ubuntu"],
+                Self::Rpm => &["rpm", "rpms", "fedora", "suse", "opensuse", "rhel"],
+            })
+        };
+        let theirs = [Self::Pacman, Self::Deb, Self::Rpm].into_iter().any(of);
+        match (other, of(self)) {
+            (true, _) => 3,
+            (_, true) => 0,
+            _ if theirs => 2, // or the name of the machine that it was built on
+            _ => 1,
+        }
+    }
+
     /// The package's name as the file is usually called; the file itself has the last word.
     pub fn guess(self, file: &str) -> Option<&str> {
         match self {
@@ -138,18 +162,39 @@ impl Family {
         }
     }
 
-    fn install(self, files: &[&Path]) -> Command {
-        let zypper = self == Self::Rpm && !Path::new("/usr/bin/dnf").exists() && Path::new("/usr/bin/zypper").exists();
-        let argv: &[&str] = match self {
-            Self::Pacman => &["pacman", "-U"],
-            Self::Deb => &["apt-get", "install"],
-            Self::Rpm if zypper => &["zypper", "install", "--allow-unsigned-rpm"],
-            Self::Rpm => &["dnf", "install"],
+    /// What installs exactly these files, whatever is there now.
+    pub fn install(self, files: &[(&Path, Than)], zypper: bool) -> Vec<Vec<String>> {
+        let is = |than: Than| files.iter().any(|(_, t)| *t == than);
+        let with = |argv: &[&str], some: &dyn Fn(Than) -> bool| -> Vec<String> {
+            let these = files.iter().filter(|(_, t)| some(*t)).map(|(file, _)| file.display().to_string());
+            argv.iter().map(|a| a.to_string()).chain(these).collect()
         };
-        let mut command = Command::new(argv[0]);
-        command.args(&argv[1..]).args(files);
-        command
+        let all = |argv: &[&str]| vec![with(argv, &|_| true)];
+        match self {
+            Self::Pacman => all(&["pacman", "-U"]),
+            Self::Deb if is(Than::Newer) => all(&["apt-get", "install", "--reinstall", "--allow-downgrades"]),
+            Self::Deb if is(Than::Same) => all(&["apt-get", "install", "--reinstall"]),
+            Self::Deb => all(&["apt-get", "install"]),
+            Self::Rpm if zypper && (is(Than::Same) || is(Than::Newer)) => {
+                all(&["zypper", "install", "--allow-unsigned-rpm", "--force", "--oldpackage"])
+            }
+            Self::Rpm if zypper => all(&["zypper", "install", "--allow-unsigned-rpm"]),
+            // has a command for each
+            Self::Rpm => [(Than::Older, "install"), (Than::Same, "reinstall"), (Than::Newer, "downgrade")]
+                .into_iter()
+                .filter(|(than, _)| is(*than))
+                .map(|(than, what)| with(&["dnf", what], &|t| t == than))
+                .collect(),
+        }
     }
+}
+
+/// What is installed, next to a file: an older version or nothing, the same, or a newer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Than {
+    Older,
+    Same,
+    Newer,
 }
 
 impl System for Family {
@@ -456,6 +501,15 @@ pub fn series(version: &str) -> String {
     numbers.split('.').take(2).collect::<Vec<_>>().join(".")
 }
 
+/// The numbers at the start of a version: `0.5.0.r12.gabcdef` and `0.5.0-dev3` come before or after 0.5.0, depending on
+/// who counts, and are both 0.5.0 here.
+pub fn numbers(version: &str) -> &str {
+    let is_number = |w: &&str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    let long: usize = version.split('.').take_while(is_number).map(|w| w.len() + 1).sum();
+    let rest = version[long.min(version.len())..].bytes().take_while(u8::is_ascii_digit).count();
+    version[..(long + rest).min(version.len())].trim_end_matches('.')
+}
+
 /// Whether it is the date of a release, as in `2024.1`.
 pub fn is_date(version: &str) -> bool {
     let first = version.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
@@ -511,10 +565,24 @@ pub fn install_checked(files: &[String]) -> Result<bool> {
             copy_checked(from, &to, sha256)?;
             copies.push(to);
         }
-        let paths: Vec<&Path> = copies.iter().map(|p| p.as_path()).collect();
-        let mut command = family.install(&paths);
-        let zypper = command.get_program() == "zypper";
-        Ok(went_well(command.env_remove("TAGALONG").status()?.code(), zypper))
+        let mut these = Vec::new();
+        for file in &copies {
+            let meta = family.read(file)?;
+            let than = match family.installed(&meta.name)? {
+                Some(have) if have == meta.version => Than::Same,
+                Some(have) if family.newer(&have, &meta.version)? => Than::Newer,
+                _ => Than::Older,
+            };
+            these.push((file.as_path(), than));
+        }
+        let zypper = !Path::new("/usr/bin/dnf").exists() && Path::new("/usr/bin/zypper").exists();
+        for argv in family.install(&these, zypper) {
+            let status = Command::new(&argv[0]).args(&argv[1..]).env_remove("TAGALONG").status()?;
+            if !went_well(status.code(), argv[0] == "zypper") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     })();
     let _ = std::fs::remove_dir_all(place);
     done

@@ -33,6 +33,21 @@ pub struct Followed {
     pub account: Option<String>,
     /// How well its files could be checked so far. Less than that isn't accepted later.
     pub proof: Level,
+    /// You have something that isn't released yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trying: Option<Trying>,
+}
+
+/// What `tagalong try` installed. It has the version of the last release, or of the next one, so the version alone
+/// doesn't say whether a release is newer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trying {
+    pub commit: String,
+    pub branch: String,
+    /// The version of the package. If another one is installed, this is over.
+    pub version: String,
+    /// The version of the newest release then. A newer one replaces it.
+    pub after: String,
 }
 
 impl Followed {
@@ -128,6 +143,14 @@ impl Store {
         self.repos.retain(|r| !r.repo.eq_ignore_ascii_case(&new.repo));
         self.repos.push(new);
         self.repos.sort_by_key(|r| r.repo.to_lowercase());
+        self.save()
+    }
+
+    /// Remembers what you try, or that you don't any more.
+    pub fn try_out(&mut self, repo: &str, what: Option<Trying>) -> Result<()> {
+        if let Some(f) = self.repos.iter_mut().find(|f| f.repo == repo) {
+            f.trying = what;
+        }
         self.save()
     }
 

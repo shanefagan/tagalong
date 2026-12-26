@@ -15,11 +15,13 @@ mod sign;
 mod store;
 #[cfg(test)]
 mod tests;
+mod trial;
 mod words;
 
 use std::cell::OnceCell;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -103,6 +105,24 @@ enum Command {
         /// For your own project, after you pushed a tag
         #[arg(long, value_name = "MINUTES", num_args = 0..=1, require_equals = true, default_missing_value = "30", requires = "repos")]
         wait: Option<u64>,
+    },
+    /// Install what GitHub's workflows built from the newest commit, before it is released. The next release takes its
+    /// place. GitHub wants you to be signed in for that: gh auth login
+    Try {
+        /// One that you follow: its address, or the end of it, such as owner/name
+        repo: String,
+        /// Another branch than the main one
+        #[arg(long)]
+        branch: Option<String>,
+        /// Wait until it is built, for so many minutes at most (30 if you don't say). For your own project, after a push
+        #[arg(long, value_name = "MINUTES", num_args = 0..=1, require_equals = true, default_missing_value = "30")]
+        wait: Option<u64>,
+        /// Download and check everything, but install nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Go back to the newest release now
+        #[arg(long, conflicts_with_all = ["branch", "wait"])]
+        back: bool,
     },
     /// Show what you follow and whose key you trust for it
     List {
@@ -220,6 +240,10 @@ fn run(command: Command) -> Result<u8> {
         }
         Command::Check { notify, json } => session.check(notify, json),
         Command::Update { repos, dry_run, wait } => session.update(&repos, dry_run, wait),
+        Command::Try { repo, dry_run, back: true, .. } => session.back(&repo, dry_run),
+        Command::Try { repo, branch, wait, dry_run, .. } => {
+            session.try_out(&repo, branch.as_deref(), wait.map(|m| Duration::from_secs(60 * m)), dry_run)
+        }
         Command::List { json } => session.list(json),
         Command::Remove { repo } => session.remove(&repo),
         Command::InstallChecked { .. }

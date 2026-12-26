@@ -25,6 +25,7 @@ You are asked once for each maintainer: the next repository of theirs that is si
 | `tagalong check` | say what has a newer release (exit status 10 if anything has) |
 | `tagalong update` | check and install newer releases (`--dry-run`: only check; `--wait`: until there is one) |
 | `tagalong look ADDRESS` | say what its packages would bring, without following or installing anything |
+| `tagalong try owner/name` | install what was built from its newest commit, before there is a release, see [below](#before-there-is-a-release) |
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
 | `tagalong login https://github.com/owner` | keep a token that reads their private repositories (`logout` forgets it) |
@@ -151,6 +152,25 @@ tagalong update you/project --wait
 
 It says what runs meanwhile. If a workflow fails, it stops and gives you the link to it.
 
+### Before there is a release
+
+To use something for a while before you release it, push it, and install what GitHub's workflows built from it:
+
+```
+git push
+tagalong try you/project --wait
+```
+
+This takes the newest commit that is signed with the key you trust, and the packages that its workflows kept. The next
+release takes its place, even if it has the same version. `tagalong try you/project --back` goes back to the last one
+right away.
+
+It works with every project you follow on GitHub, if its workflows keep packages: when a maintainer writes "this is
+fixed, can you try it?", you can. Nothing of this kind is ever installed unless you ask for it.
+
+GitHub only gives these files to somebody who is signed in, even if the repository is public. tagalong uses the token
+of [`gh`](https://cli.github.com) for that, or the one from `tagalong login`.
+
 Your coding agent can do this too, and set up a project for it. Give it the skill:
 
 ```
@@ -184,10 +204,10 @@ The token (it isn't shown when you paste it):
 ```
 
 After that `add`, `check` and `update` work as with public ones, and with the same checks. The token goes into your
-keyring (or on a system without one into a file only you can read), to GitHub's API, and nowhere else. It isn't used
-for public repositories. A token of this kind is for one owner; do the same for the next one. When it ends, the daily
-check tells you. If you are only a collaborator in somebody's repository, GitHub doesn't offer this kind; one of the
-old kind works too, but may do more than read.
+keyring (or on a system without one into a file only you can read), to GitHub's API, and nowhere else. For public
+repositories only `tagalong try` uses it. A token of this kind is for one owner; do the same for the next one. When it
+ends, the daily check tells you. If you are only a collaborator in somebody's repository, GitHub doesn't offer this
+kind; one of the old kind works too, but may do more than read.
 
 In a script or on a server, `tagalong login https://github.com/owner < file` does it without questions, or set
 `GITHUB_TOKEN`, which is then used for everything.
@@ -218,8 +238,8 @@ once a user accepts it.
 
 - Only OpenPGP signatures count, not those made with SSH, X.509, minisign or cosign.
 - Image-based systems (Silverblue, Bazzite) aren't supported.
-- No account or token is needed for public repositories. GitHub does limit how much one internet connection may ask
-  its API in an hour (60 questions). `check` doesn't use it for them; adding or updating a repository takes about six.
-  If you need more, set `GITHUB_TOKEN`.
+- No account or token is needed for public repositories, except to `try` something that isn't released. GitHub does
+  limit how much one internet connection may ask its API in an hour (60 questions). `check` doesn't use it for them;
+  adding or updating a repository takes about six. If you need more, set `GITHUB_TOKEN`.
 
 MIT licence.

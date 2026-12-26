@@ -13,12 +13,14 @@ use serde_json::Value;
 use crate::brings::{Brings, Contents};
 use crate::commands::Session;
 use crate::follow::{Ask, Checked, Desk, repo_name};
-use crate::github::{Asset, Building, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
+use crate::github::{Asset, Building, Built, Commit, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
 use crate::keys::{is_in, key_in, renewed, revoked, tidy_fingerprint, who_signed_file};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
 use crate::proof::{Level, TagCheck, Trust, check_tag};
 use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store};
+
+mod trial;
 
 const KEY: &str = "351BB1F42821DB17E8150A8F4E29164D00A85202";
 const OTHER_KEY: &str = MAKER; // also in that account
@@ -50,6 +52,11 @@ struct Fake {
     asked: RefCell<Vec<&'static str>>,
     /// What a workflow does about the tag: the next answer is the last one here.
     building: RefCell<Vec<Building>>,
+    commits: Vec<Commit>,
+    built: Built,
+    /// What a workflow kept, by its name.
+    archives: HashMap<String, Vec<u8>>,
+    opened: RefCell<Vec<String>>,
 }
 
 fn fake(json: &str) -> Fake {
@@ -73,6 +80,10 @@ fn fake(json: &str) -> Fake {
         sent: HashMap::new(),
         asked: RefCell::default(),
         building: RefCell::default(),
+        commits: Vec::new(),
+        built: Built { state: Building::Nothing, kept: Vec::new(), elsewhere: None },
+        archives: HashMap::new(),
+        opened: RefCell::default(),
     }
 }
 
@@ -87,6 +98,18 @@ impl Forge for Fake {
     fn building(&self, _: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
         assert!(wanted("v1.0") && !wanted("v1.1"));
         Ok(self.building.borrow_mut().pop().unwrap_or(Building::Unknown))
+    }
+    fn commits(&self, _: &str, branch: &str) -> Result<Vec<Commit>> {
+        assert_eq!(branch, "main");
+        Ok(self.commits.clone())
+    }
+    fn built(&self, _: &str, _: &str, _: &str) -> Result<Built> {
+        Ok(self.built.clone())
+    }
+    fn archive(&self, _: &str, kept: &Asset, to: &mut dyn Write) -> Result<String> {
+        self.opened.borrow_mut().push(kept.name.clone());
+        to.write_all(&self.archives[&kept.name])?;
+        Ok(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&self.archives[&kept.name])))
     }
     fn repo(&self, _: &str) -> Result<Repo> {
         self.asked.borrow_mut().push("repo");
@@ -196,6 +219,7 @@ fn followed(forge: &Fake, proof: Level) -> Followed {
         signed_by: None,
         account: None,
         proof,
+        trying: None,
     }
 }
 
@@ -986,11 +1010,9 @@ fn a_token_that_ended_or_may_not_read_enough_says_what_to_do() {
     assert!(github.repo("me/secret").is_ok());
     let less = github.attestations("me/secret", "00").unwrap_err();
     assert!(less.downcast_ref::<SignIn>().is_some());
-    assert!(
-        less.to_string().contains(
-            "It needs to read Contents and Attestations. Make a new one: tagalong login https://github.com/me"
-        )
-    );
+    assert!(less.to_string().contains(
+        "It needs to read Contents, Attestations and Actions. Make a new one: tagalong login https://github.com/me"
+    ));
 
     let (_net, github) = internet(Some("old"));
     assert!(why(github.repo("me/open")).contains("GitHub doesn't accept the token in GITHUB_TOKEN any more"));
@@ -1041,7 +1063,7 @@ fn what_a_token_looks_like() {
     assert!(crate::secret::tidy("two words").is_err());
     let form = crate::secret::form("an-owner-with-a-name-as-long-as-possible");
     assert!(form.contains("?name=tagalong-an-owner-with-a-name-as-long-as&"), "at most 40 letters: {form}");
-    assert!(form.ends_with("&contents=read&attestations=read"));
+    assert!(form.ends_with("&contents=read&attestations=read&actions=read"));
 }
 
 // ---- files that the maintainer's key vouches for itself ----
@@ -1851,6 +1873,8 @@ fn the_guide_has_the_words_that_are_said() {
         include_str!("proof.rs"),
         include_str!("sign.rs"),
         include_str!("package.rs"),
+        include_str!("trial.rs"),
+        include_str!("commands.rs"),
     ]
     .concat();
     // as they are in the program: over several lines, and with something in the gaps

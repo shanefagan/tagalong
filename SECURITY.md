@@ -2,8 +2,8 @@
 
 ## Reporting a vulnerability
 
-Please don't open a public issue. Report it through
-[GitHub's security advisories](https://github.com/shanefagan/tagalong/security/advisories/new) or by email to
+Please don't open a public issue. Report it through [GitHub's security
+advisories](https://github.com/shanefagan/tagalong/security/advisories/new) or by email to
 `shane@performativenonsense.com`, with the version (`tagalong --version`), your distribution, and how to reproduce it.
 You can expect a first answer within 72 hours. The latest release gets fixes.
 
@@ -16,7 +16,10 @@ tagalong decides which packages your package manager gets. So these are holes, w
   The one known way is described [in the README](README.md#what-is-checked): under "released under a tag signed with
   this key"
 - a key goes on counting after its revocation could be found
-- another package than the one that was checked is installed, or an older version than the one you have
+- another package than the one that was checked is installed, or an older version than the one you have, unless you
+  asked for that with `tagalong try`
+- `tagalong try` installs something that GitHub didn't build from a commit signed with the key you trust, or doesn't say
+  that a machine of somebody else took part
 - what a repository or a package contains runs or changes something before you agree to install it, or changes what you
   see when you are asked
 - a token goes to anybody but GitHub
@@ -36,7 +39,7 @@ A report that something in a package should be shown, and isn't, is welcome as a
 ## How it is built
 
 - Files are downloaded and checked as you. Root only copies them, compares each copy's SHA-256 with the one that was
-  checked, and starts the package manager.
+  checked, and starts the package manager. It reads their versions, to know what to ask it for.
 - For a signed package, nothing looks into the file before its proof is known to be as good as the last one.
 - The parts that decide are [`src/keys.rs`](src/keys.rs) (whose signature it is, and whether the key may still sign),
   [`src/proof.rs`](src/proof.rs) (from a file to a signed tag), [`src/follow.rs`](src/follow.rs) (what may be installed)

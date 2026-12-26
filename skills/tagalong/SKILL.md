@@ -43,6 +43,12 @@ them. That is what it is for.
    the tag.
 5. `tagalong update owner/name` installs it. This is where the password comes.
 
+If the person wants to use it before they decide on a release, leave the tag out. Commit signed (`git commit -S`),
+`git push`, and `tagalong try owner/name --wait --dry-run`: it waits for the workflows of that commit, downloads what
+they built and checks it. Without `--dry-run` it installs that, which takes the password. `list --json` then has the
+commit under `trying`, and the next release replaces it. The project's workflow has to keep its packages with
+`actions/upload-artifact`; the guide has a section about it.
+
 To see where things are, `list --json` has what is followed and installed, and `check --json` what has something newer.
 `check` ends with 10 if anything has. 1 is always an error or a no.
 

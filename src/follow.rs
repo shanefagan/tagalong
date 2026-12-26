@@ -10,9 +10,11 @@ use crate::brings::{Brings, Finding};
 use crate::forges::GITHUB;
 use crate::github::{Asset, Forge, Release, Repo, TagRef};
 use crate::keys::{self, Signer};
-use crate::package::{Family, Meta, System, is_date, is_in_series, is_unfinished, tag_prefix, tag_version, upstream};
+use crate::package::{
+    Family, Meta, System, is_date, is_in_series, is_unfinished, numbers, tag_prefix, tag_version, upstream,
+};
 use crate::proof::{self, Level, TagCheck, Trust};
-use crate::store::Followed;
+use crate::store::{Followed, Trying};
 use crate::words::plain;
 
 /// A package whose file was checked, ready to be handed over.
@@ -173,6 +175,11 @@ impl Offer {
     }
 }
 
+/// Whether a name from somebody else can be one for a file here.
+pub fn is_file_name(name: &str) -> bool {
+    !name.is_empty() && plain(name) == name && !name.contains('/') && !name.starts_with(['.', '-'])
+}
+
 fn no_release(repo: &Repo) -> String {
     let hint = if repo.private { ", or the token may not read its contents" } else { "" };
     format!("{} has no release{hint}", repo.full_name)
@@ -300,11 +307,10 @@ impl Desk<'_> {
         let (tag, latest) = self.newest(&repo.full_name, have, series)?.with_context(none)?;
         let release = self.forge.release(&repo.full_name, &tag)?.with_context(|| no_release(repo))?;
         let passed_over = Some(latest).filter(|latest| *latest != release.tag_name).map(|tag| plain(&tag));
-        let fine = |s: &str| !s.is_empty() && plain(s) == s;
-        ensure!(fine(&release.tag_name), "{} has a release with an odd tag: {:?}", repo.full_name, release.tag_name);
+        let tag = &release.tag_name;
+        ensure!(!tag.is_empty() && plain(tag) == *tag, "{} has a release with an odd tag: {tag:?}", repo.full_name);
         for name in release.assets.iter().map(|a| &a.name) {
-            let file = fine(name) && !name.contains('/') && !name.starts_with(['.', '-']);
-            ensure!(file, "{name:?} in {} is no name for a file", release.tag_name);
+            ensure!(is_file_name(name), "{name:?} in {tag} is no name for a file");
         }
         Ok((release, passed_over))
     }
@@ -446,11 +452,17 @@ impl Desk<'_> {
         Ok(case.tag.get().expect("just set"))
     }
 
+    /// Where the files of a release are kept, or those of a commit. Only you can read them.
+    pub fn folder(&self, repo: &str, of: &str) -> Result<PathBuf> {
+        let dir = self.downloads.join(repo.replace('/', "_")).join(of.replace('/', "_"));
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
+        Ok(dir)
+    }
+
     /// Downloads a file unless it is there, and compares it with the checksums there are.
     fn fetch(&self, case: &Case, asset: &Asset, signed: bool) -> Result<(PathBuf, String)> {
         let (repo, tag) = (&case.repo.full_name, &case.release.tag_name);
-        let dir = self.downloads.join(repo.replace('/', "_")).join(tag.replace('/', "_"));
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
+        let dir = self.folder(repo, tag)?;
         let path = dir.join(&asset.name);
         let listed = case.sums.as_ref().and_then(|s| Some((s, s.of(&asset.name)?)));
         ensure!(
@@ -626,25 +638,60 @@ impl Desk<'_> {
         Ok(Offer { repo: case.repo, tag: case.release.tag_name, signer, unsigned, passed_over, packages })
     }
 
+    /// What you have between two releases, if it is still what is installed.
+    pub fn tried<'f>(&self, f: &'f Followed) -> Result<Option<&'f Trying>> {
+        let Some(t) = &f.trying else { return Ok(None) };
+        Ok((self.oldest(&f.packages)?.as_ref() == Some(&t.version)).then_some(t))
+    }
+
+    /// What to remember about packages that were installed between two releases.
+    pub fn trying(&self, f: &Followed, commit: &str, branch: &str) -> Result<Option<Trying>> {
+        let Some(version) = self.oldest(&f.packages)? else { return Ok(None) };
+        let newest = self.newest(&f.repo, None, f.series.as_deref())?;
+        let after = newest.map_or_else(|| "0".into(), |(tag, _)| plain(tag_version(&tag)));
+        Ok(Some(Trying { commit: commit.into(), branch: branch.into(), version, after }))
+    }
+
+    /// The version you have, and the one that a release has to be newer than.
+    pub fn have(&self, f: &Followed) -> Result<Option<(String, String)>> {
+        let Some(have) = self.oldest(&f.packages)? else { return Ok(None) };
+        let than = self.tried(f)?.map_or_else(|| upstream(&have).to_string(), |t| t.after.clone());
+        Ok(Some((have, than)))
+    }
+
     /// The version of the newest release and the one you have, if it is newer. Nothing is checked yet.
     pub fn newer(&self, f: &Followed) -> Result<Option<(String, String)>> {
         // removed by hand: it isn't brought back
-        let Some(have) = self.oldest(&f.packages)? else { return Ok(None) };
-        let Some((tag, _)) = self.newest(&f.repo, Some(upstream(&have)), f.series.as_deref())? else { return Ok(None) };
+        let Some((have, than)) = self.have(f)? else { return Ok(None) };
+        let Some((tag, _)) = self.newest(&f.repo, Some(&than), f.series.as_deref())? else { return Ok(None) };
         let version = tag_version(&tag);
-        Ok(self.system.newer(version, upstream(&have))?.then(|| (plain(version), have)))
+        // What you try may be on its way to 0.5, when 0.4.1 comes out
+        let ahead = self.tried(f)?.is_some() && self.system.newer(numbers(upstream(&have)), version)?;
+        Ok((!ahead && self.system.newer(version, &than)?).then(|| (plain(version), have)))
     }
 
-    /// Checks a newer release as strictly as the first one.
-    pub fn update(&self, f: &Followed, keys: &str) -> Result<Vec<Checked>> {
+    /// The repository, if it is still the one that you followed.
+    pub fn same_repo(&self, f: &Followed) -> Result<Repo> {
         let repo = self.forge.repo(&f.repo)?;
         ensure!(
             repo.id == f.id,
             "{} is another repository now than the one you followed. If that's right, remove it and add it again",
             f.repo
         );
-        let have = self.oldest(&f.packages)?;
-        let (release, _) = self.release(&repo, have.as_deref().map(upstream), f.series.as_deref())?;
+        Ok(repo)
+    }
+
+    /// Checks a newer release as strictly as the first one.
+    pub fn update(&self, f: &Followed, keys: &str) -> Result<Vec<Checked>> {
+        let than = self.have(f)?.map(|(_, than)| than);
+        let (packages, tag) = self.newest_packages(f, keys, than.as_deref())?;
+        self.only_newer(packages, &tag, self.tried(f)?)
+    }
+
+    /// The packages of the newest release that is newer than this version, or of the newest one.
+    pub fn newest_packages(&self, f: &Followed, keys: &str, than: Option<&str>) -> Result<(Vec<Checked>, String)> {
+        let repo = self.same_repo(f)?;
+        let (release, _) = self.release(&repo, than, f.series.as_deref())?;
         let mut case = Case::new(repo, release);
         (case.pinned, case.followed) = (f.key.as_deref(), Some(f));
         let _ = case.keys.set(keys.to_string());
@@ -656,7 +703,7 @@ impl Desk<'_> {
             }
         }
         let packages = self.collect(&case, |_| Ok(want))?;
-        self.only_newer(packages, &case.release.tag_name)
+        Ok((packages, case.release.tag_name))
     }
 
     pub fn look(&self, p: &Checked) -> Result<Look> {
@@ -668,24 +715,25 @@ impl Desk<'_> {
         Ok(Look { new: Some(all.since(&old)), script_changed: all.script_changed(&old), all })
     }
 
-    /// Leaves out what is installed already, and refuses to go back.
-    pub fn only_newer(&self, packages: Vec<Checked>, tag: &str) -> Result<Vec<Checked>> {
+    /// Leaves out what is installed already, and refuses to go back. What you tried gives way to a release of the same
+    /// version, too.
+    pub fn only_newer(&self, packages: Vec<Checked>, tag: &str, tried: Option<&Trying>) -> Result<Vec<Checked>> {
         let mut out = Vec::new();
         for p in packages {
             if let Some(have) = self.system.installed(&p.meta.name)? {
-                ensure!(
-                    !self.system.newer(&have, &p.meta.version)?,
-                    "{} {} is older than the {have} you have",
-                    p.meta.name,
-                    p.meta.version
-                );
-                if have == p.meta.version {
+                let back = match tried {
+                    Some(_) => self.system.newer(numbers(upstream(&have)), upstream(&p.meta.version))?,
+                    None => self.system.newer(&have, &p.meta.version)?,
+                };
+                ensure!(!back, "{} {} is older than the {have} you have", p.meta.name, p.meta.version);
+                if have == p.meta.version && tried.is_none() {
                     continue;
                 }
+                let than = tried.map_or(upstream(&have), |t| &t.after);
                 // Only the tag is signed here, not what the package says about itself.
                 ensure!(
-                    p.level != Level::Release || self.system.newer(tag_version(tag), upstream(&have))?,
-                    "{} says it is version {}, but its tag {tag} isn't newer than the {have} you have",
+                    p.level != Level::Release || self.system.newer(tag_version(tag), than)?,
+                    "{} says it is version {}, but its tag {tag} isn't newer than the {than} you have",
                     p.meta.name,
                     p.meta.version
                 );

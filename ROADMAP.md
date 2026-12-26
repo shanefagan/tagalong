@@ -9,15 +9,13 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 
 - [ ] A month of updates on a real computer, tagalong's own among them
 - [ ] A real release that is refused, to see whether the message is enough to know what to do
-- [ ] openSUSE: updating an installed package with zypper has never run (looking and following have)
+- [x] openSUSE: installing, updating, going back and the same version again, with a real zypper in a container
 - [ ] ARM: the packages are built and tried in containers, but nobody has used them on such a computer
 
 **Your own projects**
 
 - [x] `update --wait`, a skill for coding agents, `--json`
-- [ ] `tagalong try ADDRESS`: install what a workflow built from the newest commit, without a release. It needs a
-      signed commit and a token (GitHub gives artifacts only to somebody who is signed in), says that it's less proof
-      than a release has, and remembers it, so that the next release replaces it even with the same version
+- [x] `tagalong try`: install what a workflow built from the newest signed commit, without a release
 
 **Which version**
 

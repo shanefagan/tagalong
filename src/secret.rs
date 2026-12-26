@@ -93,7 +93,7 @@ pub fn form(owner: &str) -> String {
     let name: String = format!("tagalong-{owner}").chars().take(40).collect();
     format!(
         "https://github.com/settings/personal-access-tokens/new?name={name}&description=Reads+releases+for+tagalong\
-         &target_name={owner}&expires_in=365&contents=read&attestations=read"
+         &target_name={owner}&expires_in=365&contents=read&attestations=read&actions=read"
     )
 }
 

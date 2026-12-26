@@ -1,7 +1,7 @@
 # What tagalong expects of a repository
 
 For maintainers who want `tagalong add https://…/you/project` to work, and for coding agents who set it up for them.
-Everything here is what version 0.4 checks, no more and no less.
+Everything here is what version 0.5 checks, no more and no less.
 
 - [In short](#in-short)
 - [The release](#the-release)
@@ -10,6 +10,7 @@ Everything here is what version 0.4 checks, no more and no less.
 - [The proof](#the-proof): one of four
 - [The key](#the-key), and [what to do when it changes](#when-your-key-changes)
 - [A workflow that does it](#a-workflow-that-does-it)
+- [Between releases](#between-releases)
 - [Look at it as others will](#look-at-it-as-others-will)
 - [When it refuses](#when-it-refuses)
 
@@ -222,6 +223,36 @@ key", which is as good for people with tagalong. Those without it have nothing t
 tagalong's [own workflow](../.github/workflows/release.yml) is a longer example, for three package formats and two
 kinds of processors.
 
+## Between releases
+
+`tagalong try you/project` installs what a workflow built from your newest commit. That is for yourself, and for
+people who helped you find a problem and can now see whether it's gone. It only works on GitHub, and needs this:
+
+- **Your commits are signed** with the same key as your releases: `git config commit.gpgsign true`.
+  - The newest one that is signed counts. If newer ones aren't, tagalong says so and leaves them out.
+  - A merge with the button on GitHub's website is signed by GitHub, not by you. Merge on your computer instead, or
+    push a commit of your own after it.
+- **A workflow builds packages for every push** (`on: push: branches: [main]`), and keeps them with
+  `actions/upload-artifact`:
+
+  ```yaml
+        - uses: actions/upload-artifact@v7
+          with:
+            name: packages
+            path: packages/*
+            if-no-files-found: error
+  ```
+
+  - Runs for a pull request don't count, and neither do those that somebody started by hand.
+  - Everything that runs for this push has to end well. So a commit that fails its tests isn't installed.
+  - The files can be in folders and in several archives. If the name of an archive has the distribution in it
+    (`packages-deb`, `arch` …), people download less.
+- **The version** can be that of the last release or already that of the next one. The next release replaces both.
+
+It proves about as much as a [build record](#2-built-from-a-commit-signed-with-this-key), but only GitHub's answer
+says which files belong to the commit, and nothing that could be looked up later. If a machine of your own took part
+in the build, people are told and asked.
+
 ## Look at it as others will
 
 ```
@@ -262,4 +293,7 @@ maintainers](https://github.com/shanefagan/blocker/blob/main/docs/policy.md#for-
 | the signed list has something other than checksums in it | Only lines from `sha256sum` may be in it |
 | … is older than the … you have | The version in the package is lower than what is installed |
 | … says it is version …, but its tag … isn't newer | The tag and the package don't have the same version |
+| none of the last … commits on … is signed with the key you trust | From `tagalong try`: see [between releases](#between-releases) |
+| GitHub ran nothing for … | From `tagalong try`: no workflow ran when that commit was pushed. It may be too new (`--wait`), or was pushed together with newer ones |
+| the workflows for … kept no files | From `tagalong try`: add `actions/upload-artifact`. GitHub deletes what it kept after 90 days, or sooner |
 | nothing shows that … was built from … | From `tagalong sign`: a file in the draft has no build record. Attest every file that you upload |

@@ -24,6 +24,8 @@ pub struct Repo {
     pub owner: Owner,
     #[serde(default)]
     pub private: bool,
+    #[serde(default)]
+    pub default_branch: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,7 +75,47 @@ pub enum TagRef {
     Useless(&'static str),
 }
 
-/// What GitHub is doing about a tag that has no release yet.
+/// As much of a commit's ID as people use.
+pub fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+/// The text that was signed is the whole commit without the signature.
+#[derive(Debug, Clone, Default)]
+pub struct Commit {
+    pub sha: String,
+    pub text: String,
+    pub signature: String,
+}
+
+impl Commit {
+    pub fn short(&self) -> &str {
+        short(&self.sha)
+    }
+
+    /// The first line of what its author wrote about it.
+    pub fn subject(&self) -> &str {
+        self.text.split_once("\n\n").and_then(|(_, words)| words.lines().next()).unwrap_or_default()
+    }
+
+    /// When it was made, in seconds.
+    pub fn made(&self) -> u64 {
+        let line = self.text.lines().find(|l| l.starts_with("committer ")).unwrap_or_default();
+        line.rsplit(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+}
+
+/// What workflows made of a commit.
+#[derive(Debug, Clone)]
+pub struct Built {
+    pub state: Building,
+    /// The archives that they kept.
+    pub kept: Vec<Asset>,
+    /// A machine that took part and isn't GitHub's.
+    pub elsewhere: Option<String>,
+}
+
+/// What GitHub is doing about a tag that has no release yet, or about a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Building {
     /// It can't be asked.
@@ -116,10 +158,22 @@ pub trait Forge {
     fn building(&self, _repo: &str, _wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
         Ok(Building::Unknown)
     }
+    /// The last commits on a branch, the newest first.
+    fn commits(&self, repo: &str, _branch: &str) -> Result<Vec<Commit>> {
+        bail!("what was built between releases can only be had from GitHub, and not from {}", self.name(repo))
+    }
+    /// What became of a commit that was pushed to this branch.
+    fn built(&self, _repo: &str, _branch: &str, _commit: &str) -> Result<Built> {
+        Ok(Built { state: Building::Unknown, kept: Vec::new(), elsewhere: None })
+    }
+    /// Writes an archive that a workflow kept, and returns its SHA-256.
+    fn archive(&self, repo: &str, _kept: &Asset, _to: &mut dyn Write) -> Result<String> {
+        bail!("{} keeps nothing", self.name(repo))
+    }
 }
 
 /// Where a server doesn't say how large a file is.
-const LARGEST: u64 = 4 << 30;
+pub const LARGEST: u64 = 4 << 30;
 
 /// An answer isn't larger than this, whatever server it is.
 const MOST: usize = 32 << 20;
@@ -169,6 +223,10 @@ pub struct GitHub {
     find: Find,
     found: RefCell<HashMap<String, Option<String>>>,
     private: RefCell<HashSet<String>>,
+    /// Asks GitHub's own program for its token.
+    from_gh: fn() -> Option<String>,
+    /// Your token for what GitHub gives nobody without one. Not from the environment.
+    mine: RefCell<Option<String>>,
     /// Whether something that a workflow ran for is a tag, by repository and name.
     tags: RefCell<HashMap<(String, String), bool>>,
     looks: Cell<u64>,
@@ -194,7 +252,7 @@ enum Answer<T> {
 impl GitHub {
     pub fn new(find: Find) -> Result<Self> {
         let token = ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|k| std::env::var(k).ok()).filter(|t| !t.is_empty());
-        Self::at("https://api.github.com", "https://github.com", token, find)
+        Ok(Self { from_gh, ..Self::at("https://api.github.com", "https://github.com", token, find)? })
     }
 
     /// With this token for everything.
@@ -220,6 +278,8 @@ impl GitHub {
             find,
             found,
             private,
+            from_gh: || None,
+            mine: RefCell::default(),
             tags,
             looks: Cell::new(0),
             releases: RefCell::default(),
@@ -252,7 +312,7 @@ impl GitHub {
 
     fn token_for(&self, repo: &str) -> Result<Option<String>> {
         if self.token.is_some() || !self.is_private(repo) {
-            return Ok(self.token.clone());
+            return Ok(self.token.clone().or_else(|| self.mine.borrow().clone()));
         }
         let owner = owner(repo);
         let why = || {
@@ -261,6 +321,22 @@ impl GitHub {
             ))
         };
         Ok(Some(self.owners(repo).ok_or_else(why)?))
+    }
+
+    /// GitHub gives what a workflow kept only to somebody who is signed in, also if everybody can read the code.
+    fn sign_in(&self, repo: &str) -> Result<()> {
+        if self.token.is_some() || self.is_private(repo) || self.mine.borrow().is_some() {
+            return Ok(());
+        }
+        let owner = owner(repo);
+        let token = (self.from_gh)().or_else(|| self.owners(repo)).with_context(|| {
+            SignIn(format!(
+                "GitHub gives what its workflows built only to those who are signed in, even if the repository is \
+                 public. Sign in with its own program, gh auth login, or: tagalong login https://github.com/{owner}"
+            ))
+        })?;
+        self.mine.replace(Some(token));
+        Ok(())
     }
 
     fn no_such(&self, repo: &str) -> anyhow::Error {
@@ -374,6 +450,7 @@ impl GitHub {
         let owner = owner(repo);
         let (which, new) = match self.token {
             Some(_) => ("the token in GITHUB_TOKEN".to_string(), "Set another one".to_string()),
+            None if !self.is_private(repo) => ("the token that gh has".into(), "Sign in again: gh auth login".into()),
             None => (
                 format!("your token for {owner}"),
                 format!("Make a new one: tagalong login https://github.com/{owner}"),
@@ -384,13 +461,63 @@ impl GitHub {
             _ if sso => {
                 format!("{owner} wants {which} to be authorised for its single sign-on, on GitHub next to the token")
             }
-            _ => format!("{which} may not read that in {repo}. It needs to read Contents and Attestations. {new}"),
+            _ => format!(
+                "{which} may not read that in {repo}. It needs to read Contents, Attestations and Actions. {new}"
+            ),
         })
     }
 }
 
 fn owner(repo: &str) -> &str {
     repo.split('/').next().unwrap_or(repo)
+}
+
+/// The token that `gh` has, for questions that would otherwise be counted or not answered.
+pub fn from_gh() -> Option<String> {
+    let out = std::process::Command::new("gh").args(["auth", "token"]).stderr(std::process::Stdio::null()).output();
+    let out = out.ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8(out.stdout).ok()?.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// What was signed, and the signature, as GitHub shows both for a tag or a commit.
+#[derive(Deserialize)]
+struct Verification {
+    payload: Option<String>,
+    signature: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Runs {
+    workflow_runs: Vec<Run>,
+}
+
+#[derive(Deserialize)]
+struct Run {
+    #[serde(default)]
+    id: u64,
+    name: Option<String>,
+    head_branch: Option<String>,
+    #[serde(default)]
+    head_sha: String,
+    #[serde(default)]
+    event: String,
+    status: String,
+    conclusion: Option<String>,
+    html_url: String,
+}
+
+/// What came of everything that ran for this tag or commit.
+fn state(runs: &[&Run], what: &str) -> Building {
+    let what = what.to_string();
+    if let Some(run) = runs.iter().find(|r| r.status != "completed") {
+        return Building::Running(what, run.name.clone().unwrap_or_default());
+    }
+    let fine = |r: &&&Run| matches!(r.conclusion.as_deref(), Some("success" | "skipped" | "neutral"));
+    match runs.iter().find(|r| !fine(r)) {
+        Some(run) => Building::Failed(what, run.html_url.clone()),
+        None if runs.is_empty() => Building::Nothing,
+        None => Building::Done(what),
+    }
 }
 
 fn seconds() -> u64 {
@@ -433,6 +560,12 @@ pub fn encoded(tag: &str) -> String {
         '%' | '#' | '?' | ' ' => format!("{out}%{:02X}", c as u32),
         _ => out + &c.to_string(),
     })
+}
+
+/// Anything as a value in an address.
+fn value(text: &str) -> String {
+    let same = |b: u8| b.is_ascii_alphanumeric() || b"-_./".contains(&b);
+    text.bytes().map(|b| if same(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// `x%2F1.0` as it was meant.
@@ -539,11 +672,6 @@ impl Forge for GitHub {
         struct Signed {
             verification: Verification,
         }
-        #[derive(Deserialize)]
-        struct Verification {
-            payload: Option<String>,
-            signature: Option<String>,
-        }
         let Answer::Found(Ref { object }) = self.api(repo, &format!("/git/ref/tags/{}", encoded(name)))? else {
             bail!("{repo} has no tag {name}");
         };
@@ -600,18 +728,6 @@ impl Forge for GitHub {
     }
 
     fn building(&self, repo: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
-        #[derive(Deserialize)]
-        struct Runs {
-            workflow_runs: Vec<Run>,
-        }
-        #[derive(Deserialize)]
-        struct Run {
-            name: Option<String>,
-            head_branch: Option<String>,
-            status: String,
-            conclusion: Option<String>,
-            html_url: String,
-        }
         let page = format!("/actions/runs?event=push&per_page={}", 30 + self.another() % 60);
         let Answer::Found(Runs { workflow_runs: runs }) = self.api(repo, &page)? else {
             return Ok(Building::Unknown);
@@ -626,13 +742,100 @@ impl Forge for GitHub {
         }
         let Some(tag) = newest else { return Ok(Building::Nothing) };
         let for_it: Vec<&Run> = runs.iter().filter(|r| r.head_branch.as_deref() == Some(&tag)).collect();
-        if let Some(run) = for_it.iter().find(|r| r.status != "completed") {
-            return Ok(Building::Running(tag, run.name.clone().unwrap_or_default()));
+        Ok(state(&for_it, &tag))
+    }
+
+    fn commits(&self, repo: &str, branch: &str) -> Result<Vec<Commit>> {
+        #[derive(Deserialize)]
+        struct One {
+            sha: String,
+            commit: Inside,
         }
-        let fine = |r: &&&Run| matches!(r.conclusion.as_deref(), Some("success" | "skipped" | "neutral"));
-        Ok(match for_it.iter().find(|r| !fine(r)) {
-            Some(run) => Building::Failed(tag, run.html_url.clone()),
-            None => Building::Done(tag),
-        })
+        #[derive(Deserialize)]
+        struct Inside {
+            verification: Verification,
+        }
+        self.sign_in(repo)?;
+        let page = format!("/commits?sha={}&per_page=30", value(branch));
+        let Answer::Found(list) = self.api::<Vec<One>>(repo, &page)? else {
+            bail!("{repo} has no branch {branch}");
+        };
+        let commit = |c: One| {
+            let v = c.commit.verification;
+            Commit { sha: c.sha, text: v.payload.unwrap_or_default(), signature: v.signature.unwrap_or_default() }
+        };
+        Ok(list.into_iter().map(commit).collect())
+    }
+
+    fn built(&self, repo: &str, branch: &str, commit: &str) -> Result<Built> {
+        #[derive(Deserialize)]
+        struct Artifacts {
+            artifacts: Vec<Artifact>,
+        }
+        #[derive(Deserialize)]
+        struct Artifact {
+            id: u64,
+            name: String,
+            size_in_bytes: u64,
+            digest: Option<String>,
+            expired: bool,
+            archive_download_url: String,
+        }
+        #[derive(Deserialize)]
+        struct Jobs {
+            jobs: Vec<Job>,
+        }
+        #[derive(Deserialize)]
+        struct Job {
+            runner_name: Option<String>,
+            /// GitHub's own machines are in group 0.
+            runner_group_id: Option<u64>,
+        }
+        self.sign_in(repo)?;
+        let mut out = Built { state: Building::Unknown, kept: Vec::new(), elsewhere: None };
+        let page = format!("/actions/runs?head_sha={commit}&event=push&per_page=50");
+        let Answer::Found(Runs { workflow_runs: runs }) = self.api(repo, &page)? else { return Ok(out) };
+        // A pull request, or somebody who starts one by hand, can have the same commit
+        let ours = |r: &&Run| {
+            r.event == "push" && r.head_sha == commit && r.head_branch.as_deref() == Some(branch) && r.id > 0
+        };
+        let runs: Vec<&Run> = runs.iter().filter(ours).collect();
+        out.state = state(&runs, commit);
+        if !matches!(out.state, Building::Done(_)) {
+            return Ok(out);
+        }
+        for run in runs {
+            let page = format!("/actions/runs/{}/artifacts?per_page=100", run.id);
+            let Answer::Found(Artifacts { artifacts }) = self.api(repo, &page)? else { continue };
+            let kept: Vec<Asset> = artifacts
+                .into_iter()
+                .filter(|a| !a.expired)
+                .map(|a| Asset {
+                    id: a.id,
+                    name: a.name,
+                    size: Some(a.size_in_bytes),
+                    digest: a.digest,
+                    browser_download_url: a.archive_download_url,
+                })
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            out.kept.extend(kept);
+            let page = format!("/actions/runs/{}/jobs?per_page=100", run.id);
+            if let Answer::Found(Jobs { jobs }) = self.api(repo, &page)? {
+                let theirs = jobs.into_iter().find(|j| j.runner_group_id.is_some_and(|g| g != 0));
+                out.elsewhere = out.elsewhere.or(theirs.map(|j| j.runner_name.unwrap_or_default()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn archive(&self, repo: &str, kept: &Asset, to: &mut dyn Write) -> Result<String> {
+        self.sign_in(repo)?;
+        let token = self.token_for(repo)?.context("no token")?;
+        // sends on to a server for files, as in `download`
+        let ask = self.client.get(format!("{}/repos/{repo}/actions/artifacts/{}/zip", self.api, kept.id));
+        self.receive(ask.bearer_auth(token), kept, to)
     }
 }
