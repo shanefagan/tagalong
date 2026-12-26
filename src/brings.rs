@@ -27,6 +27,8 @@ pub struct Finding {
 pub struct Brings {
     pub findings: Vec<Finding>,
     pub apps: Vec<String>,
+    /// The IDs of those, as the desktop knows them.
+    pub app_ids: Vec<String>,
     pub commands: Vec<String>,
     pub script: String,
     /// What each service has of root's rights; `None` is all.
@@ -256,6 +258,13 @@ fn place(path: &str) -> Option<Finding> {
     if is(&["usr/lib/NetworkManager/dispatcher.d/", "etc/NetworkManager/dispatcher.d/"]).is_some() {
         return root("network", "it runs as root when the network changes");
     }
+    if is(&["usr/share/blocker/policy.d/", "usr/share/blocker/presets/", "etc/blocker/"]).is_some() {
+        return root("blocker", "it changes what Blocker lets other apps do");
+    }
+    if let Some(app) = inside(path, "usr/share/blocker/apps/", ".yaml") {
+        let words = format!("it brings a sandbox for {app}, which counts once you accept it in Blocker");
+        return Some(finding(false, format!("sandbox {app}"), words));
+    }
     if path == "etc/ld.so.preload" || is(&["etc/ld.so.conf.d/"]).is_some() {
         return root("loader", "it changes which libraries programs load");
     }
@@ -337,7 +346,9 @@ impl Brings {
                 if app.ends_with(".desktop") && !is_on(value(text(path), "NoDisplay")) {
                     // the first Name is the app's; later ones are its menu entries
                     let name = text(path).lines().find_map(|l| l.strip_prefix("Name="));
-                    out.apps.push(name.unwrap_or(app.trim_end_matches(".desktop")).to_string());
+                    let id = app.trim_end_matches(".desktop");
+                    out.apps.push(name.unwrap_or(id).to_string());
+                    out.app_ids.push(id.to_string());
                 }
             } else if let Some(found) = place(path) {
                 out.findings.push(found);

@@ -1,18 +1,18 @@
 # tagalong
 
-Follows GitHub repositories you choose, checks who made their packages, and hands them to pacman, apt, dnf or
-zypper. For projects that publish packages in their releases, but aren't in any distribution.
+Follows repositories you choose on GitHub, GitLab or Codeberg, checks who made their packages, and hands them to
+pacman, apt, dnf or zypper. For projects that publish packages in their releases, but aren't in any distribution, and
+for your own: push a tag, and install what comes out of it.
 
 ```
-$ tagalong add jo/clipboard
-jo/clipboard v1.4.0
-  clipboard 1.4.0-1: built from a commit signed with this key
-    · the service clipboard runs in your session
-    · nothing in it runs as root by itself
-    · app: Clipboard
-    · command: clipboard
-  key 0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567
-      Jo Example <jo@example.org>
+$ tagalong add shanefagan/bpfrag
+shanefagan/bpfrag v0.19.5
+  bpfrag 0.19.5-1: released under a tag signed with this key
+    ⚠ the service bpfrag runs as root, with these of its rights: run code in the kernel, read every file, …
+    ⚠ a script runs as root when it's installed, updated or removed (13 lines)
+    · command: bpfrag
+  key 351B B1F4 2821 DB17 E815 0A8F 4E29 164D 00A8 5202
+      Shane Fagan <shane@performativenonsense.com>
   GitHub says this key is the maintainer's. Compare it with their website if you can.
 Trust this key for this repository from now on? [y/N]
 ```
@@ -21,15 +21,17 @@ You are asked once for each maintainer: the next repository of theirs that is si
 
 | | |
 |---|---|
-| `tagalong add owner/name` | follow a repository, and install its package if it isn't there |
+| `tagalong add owner/name` | follow a repository, and install its package if it isn't there. Not on GitHub: `gitlab.com/owner/name` |
 | `tagalong check` | say what has a newer release (exit status 10 if anything has) |
-| `tagalong update` | check and install newer releases (`--dry-run`: only check) |
+| `tagalong update` | check and install newer releases (`--dry-run`: only check; `--wait`: until there is one) |
 | `tagalong look owner/name` | say what its packages would bring, without following or installing anything |
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
 | `tagalong login owner` | keep a token that reads their private repositories (`logout` forgets it) |
+| `tagalong skill` | print a skill for AI coding agents, see [below](#your-own-projects) |
 
-It installs nothing itself: your package manager does, asks as usual, and knows the package afterwards.
+`look`, `check` and `list` have `--json` for programs. It installs nothing itself: your package manager does, asks as
+usual, and knows the package afterwards.
 
 ## Install
 
@@ -50,8 +52,9 @@ It also builds with Rust and [just](https://just.systems): `just install`. That 
 
 ## What is checked
 
-Every file is compared with its SHA-256, from GitHub and from the release's `SHA256SUMS` if there is one. Then it needs
-one of these, best first. The key is the one you accepted when you added the repository.
+Every file is compared with its SHA-256, from GitHub and from the release's `SHA256SUMS`, where there is one. Then it
+needs one of these, best first. Outside of GitHub there is only the first. The key is the one you accepted when you
+added the repository.
 
 | `tagalong` says | |
 |---|---|
@@ -59,29 +62,32 @@ one of these, best first. The key is the one you accepted when you added the rep
 | built from a commit signed with this key | the key signed the tag, and GitHub signed which commit and workflow the file was [built from](https://docs.github.com/en/actions/concepts/security/artifact-attestations) |
 | released under a tag signed with this key | the key signed the tag, and GitHub signed that the file belongs to it (an [immutable release](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)) |
 
-Somebody who takes over the GitHub account can't give you an update with the first two: they don't have the key. The
-third one is weaker. They could put a file of their own under a newer signed tag that has no immutable release yet, or
-under one that they copied from another repository of the same maintainer.
+Somebody who takes over the maintainer's account can't give you an update with the first two: they don't have the key.
+The third one is weaker. They could put a file of their own under a newer signed tag that has no immutable release
+yet, or under one that they copied from another repository of the same maintainer.
 
-After that it is strict. It refuses a release that is signed with another key or not at all, that can be checked
-less well than the one before, or that is older than what you have, and a repository that only has the name of the
-one you followed. Root copies each file and compares it again before the package manager gets it.
+After that it is strict. It refuses a release that is signed with another key or not at all, that can be checked less
+well than the one before, or that is older than what you have, and a repository that only has the name of the one you
+followed. Root copies each file and compares it again before the package manager gets it.
 
-A project that signs nothing is refused, unless you add it with `--allow-unsigned`. When it starts to sign, add it again.
+A project that signs nothing is refused, unless you add it with `--allow-unsigned`. When it starts to sign, add it
+again.
 
 ## What a package brings
 
 A package can do anything on your system when it is installed, so you see first what it brings that runs as root, or
-acts without being started: services and which of root's rights they have, install scripts, setuid programs, polkit and
-sudo rules, udev rules, kernel modules, other package sources, and what starts with your session.
+acts without being started: services and which of root's rights they have, install scripts, setuid programs, polkit
+and sudo rules, udev rules, kernel modules, other package sources, and what starts with your session.
 
 ```
-$ tagalong look jo/netwatch
-jo/netwatch v0.3.1
-  netwatch 0.3.1-1: released under a tag signed with this key
-    ⚠ the service netwatch runs as root, with these of its rights: run code in the kernel, change the network
-    ⚠ a script runs as root when it's installed, updated or removed (12 lines)
-    · command: netwatch
+$ tagalong look shanefagan/blocker --package blocker-core
+shanefagan/blocker v0.42.0
+  blocker-core 0.42.0-1: built from a commit signed with this key
+    ⚠ the service blocker-netmon runs as root, with these of its rights: run code in the kernel, …
+    ⚠ the service blockerd runs as root, with these of its rights: load kernel modules, read and change every file, …
+    ⚠ a script runs as root when it's installed, updated or removed (24 lines)
+    · the service blocker-log-digest runs in your session
+    · commands: blocker-bwrap-exec, blocker-mcp, blockerctl
     The script:
     │ …
 ```
@@ -89,8 +95,45 @@ jo/netwatch v0.3.1
 For an update you see only what the installed version doesn't have. If something in it runs as root, or a service gets
 more rights or gives up limits, you are asked before anything is installed.
 
-**What it can't tell you** is whether the maintainer is honest, or whether their program is safe. It reads what a package
-says about itself, not what its programs do when they run.
+**What it can't tell you** is whether the maintainer is honest, or whether their program is safe. It reads what a
+package says about itself, not what its programs do when they run.
+
+With [Blocker](https://github.com/shanefagan/blocker) installed, you can run a new app in a sandbox from the start.
+After `add`, tagalong shows the one Blocker makes from what the package contains: what the app gets, what it doesn't,
+and how to turn it on. Nothing is turned on by itself. After `update` you hear about it only if the new version wants
+more than you let it have.
+
+## Your own projects
+
+Push a signed tag, and have the packages that GitHub builds from it on your computer when they are ready:
+
+```
+git tag -s v1.2.3 -m "What is new"
+git push origin v1.2.3
+tagalong update you/project --wait
+```
+
+It says what runs meanwhile. If a workflow fails, it stops and gives you the link to it.
+
+Your coding agent can do this too, and set up a project for it. Give it the skill:
+
+```
+mkdir -p ~/.claude/skills/tagalong
+tagalong skill > ~/.claude/skills/tagalong/SKILL.md
+```
+
+(That is the folder for Claude Code; others have their own.) The skill leaves to you which keys to trust, and your
+password.
+
+## GitLab, Codeberg and others
+
+Use the address: `tagalong add gitlab.com/group/project`, `tagalong add https://codeberg.org/owner/name`. Your own
+GitLab or Forgejo server works as well.
+
+GitLab and Forgejo don't sign anything about the files in a release. So there the maintainer has to: a signature on
+the package, or on the list of checksums (`SHA256SUMS`, `release.sha256` …). The key comes from the maintainer's
+account. Groups have none, and some publish their key on their website instead; download it, and use `--key FILE`.
+Private projects aren't supported there yet.
 
 ## Private repositories
 
@@ -118,9 +161,9 @@ supported yet. A private repository needs a signed `SHA256SUMS`, or signed tags 
 
 ## For maintainers
 
-Publish your packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in GitHub releases, with your public key in your GitHub account.
+Publish your packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in releases, with your public key in your account.
 
-If you build them yourself, sign the list of their checksums and upload both files with them:
+If you build them yourself, or aren't on GitHub, sign the list of their checksums and upload both files with them:
 
 ```
 sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS
@@ -128,10 +171,15 @@ gpg --armor --detach-sign SHA256SUMS
 ```
 
 If GitHub builds them, sign your tags (`git tag -s v1.2.3`) and add `actions/attest-build-provenance` to the workflow
-that builds the packages. Don't give the workflow your key to sign with: whoever gets into the account would have it too.
+that builds the packages. Don't give the workflow your key to sign with: whoever gets into the account would have it
+too.
 
-Either way, turn on *immutable releases* in the repository's settings. Nothing can be added to one afterwards, so upload
-everything to a draft and publish that.
+On GitHub, turn on *immutable releases* in the repository's settings either way. Nothing can be added to one
+afterwards, so upload everything to a draft and publish that.
+
+If your app should run in a sandbox, put one for
+[Blocker](https://github.com/shanefagan/blocker/blob/main/docs/policy.md#for-maintainers) into the package. It counts
+once a user accepts it.
 
 Then put your key's fingerprint into your README, where it can be compared:
 

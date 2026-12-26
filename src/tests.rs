@@ -14,7 +14,7 @@ use crate::brings::{Brings, Contents};
 use crate::follow::{Ask, Checked, Desk, repo_name};
 use crate::github::{Asset, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
-use crate::proof::{Level, TagCheck, Trust, check_tag, tidy_fingerprint, who_signed_file};
+use crate::proof::{Level, TagCheck, Trust, check_tag, key_in, tidy_fingerprint, who_signed_file};
 use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store};
 
@@ -88,7 +88,7 @@ impl Forge for Fake {
     fn attestations(&self, _: &str, _: &str) -> Result<Vec<Value>> {
         Ok(self.attestations.clone())
     }
-    fn keys(&self, _: &str) -> Result<String> {
+    fn keys(&self, _: &str, _: &str) -> Result<String> {
         self.asked.borrow_mut().push("keys");
         Ok(self.keys.clone())
     }
@@ -136,7 +136,7 @@ impl System for Arch {
     }
 }
 
-fn with<T>(forge: &Fake, system: &Arch, then: impl FnOnce(&Desk) -> T) -> T {
+fn with<T>(forge: &dyn Forge, system: &Arch, then: impl FnOnce(&Desk) -> T) -> T {
     let dir = tempfile::tempdir().unwrap();
     then(&Desk {
         forge,
@@ -233,7 +233,7 @@ fn a_tag_signed_by_nobody_or_somebody_else() {
     let mut forge = fake(CHIMP);
     let f = followed(&forge, Level::Release);
     forge.keys = String::new();
-    assert!(offer(&forge).unwrap().unsigned.contains("a key that isn't in the maintainer's GitHub account"));
+    assert!(offer(&forge).unwrap().unsigned.contains("a key that isn't in the maintainer's account"));
 
     let real = forge.tag.clone();
     forge.tag = TagRef::Light;
@@ -334,7 +334,7 @@ fn asset(name: &str) -> Asset {
     Asset {
         id: 0,
         name: name.into(),
-        size: 1,
+        size: Some(1),
         digest: Some(format!("sha256:{name}")),
         browser_download_url: String::new(),
     }
@@ -431,7 +431,20 @@ fn small_words() {
     );
     assert_eq!((upstream("1:0.40.1-1"), upstream("0.19.2.r265.gc85e9c8-1")), ("0.40.1", "0.19.2.r265.gc85e9c8"));
     assert_eq!(repo_name("https://github.com/shanefagan/chimp/releases").unwrap(), "shanefagan/chimp");
-    for bad in ["chimp", "a/..", "a/b c", "-/"] {
+    for (address, name) in [
+        ("https://user@github.com/shanefagan/blocker.git", "shanefagan/blocker"),
+        ("git@github.com:shanefagan/blocker.git", "shanefagan/blocker"),
+        ("github.com/shanefagan/blocker/actions/runs/1?x=1#y", "shanefagan/blocker"),
+        ("https://gitlab.com/gitlab-org/ci-cd/runner/-/releases/v1", "gitlab.com/gitlab-org/ci-cd/runner"),
+        ("git@gitlab.com:gitlab-org/ci-cd/runner.git", "gitlab.com/gitlab-org/ci-cd/runner"),
+        ("ssh://git@git.example.org:2222/me/x.git", "git.example.org/me/x"),
+        ("https://codeberg.org/me/x.y/src/branch/main", "codeberg.org/me/x.y"),
+        ("https://git.example.org/me/x/releases/tag/v1", "git.example.org/me/x"),
+        ("https://git.example.org:8443/me/x/", "git.example.org:8443/me/x"),
+    ] {
+        assert_eq!(repo_name(address).unwrap(), name);
+    }
+    for bad in ["chimp", "a/..", "a/b c", "-/", "gitlab.com/x", "gitlab.com/x/../y", "a.b:1:2/x/y", "gitlab.com//x"] {
         assert!(repo_name(bad).is_err(), "{bad}");
     }
     assert_eq!(tidy_fingerprint("351B B1F4 2821 DB17 E815  0A8F 4E29 164D 00A8 5202").unwrap(), KEY);
@@ -452,6 +465,25 @@ fn a_file_with_a_path_for_a_name() {
     let mut forge = fake(CHIMP);
     forge.release.assets[0].name = "../../x-1-1-any.pkg.tar.zst".into();
     assert!(why(offer(&forge)).contains("is no name for a file"));
+}
+
+#[test]
+fn what_blocker_says_about_an_app() {
+    let text = "org.x.App: No network (in use)\n  2.0 wants more than you accepted:\n    network: true";
+    let words =
+        |json: &str, new| crate::blocker::words(&serde_json::from_str(json).unwrap(), new, || Some(text.into()));
+    let has = r#"{"app_id": "x", "app": "X", "preset": "made", "description": "It has no network.", "wants": {}}"#;
+    let said = words(has, true).unwrap();
+    assert!(said.starts_with("Blocker has a sandbox for X. It has no network.\n  2.0 wants"), "{said}");
+    let refused = r#"{"app_id": "x", "app": "", "preset": "", "against": "It changes how your desktop works."}"#;
+    assert_eq!(words(refused, true).unwrap(), "Blocker has no sandbox for x: It changes how your desktop works.");
+    let used = r#"{"app_id": "x", "app": "X", "preset": "made", "in_use": true, "wants": {}}"#;
+    let wants = r#"{"app_id": "x", "app": "X", "preset": "made", "in_use": true, "wants": {"network": true}}"#;
+    assert_eq!(words(used, true), None);
+    for quiet in [has, refused, used] {
+        assert_eq!(words(quiet, false), None, "an update doesn't repeat what you know");
+    }
+    assert!(words(wants, false).unwrap().starts_with("⚠ X's sandbox in Blocker:\n  2.0 wants more than you accepted"));
 }
 
 // --- keeping ------------------------------------------------------------------
@@ -574,6 +606,9 @@ fn places_that_act_by_themselves_are_named() {
         ("etc/pam.d/x", true, "logs in"),
         ("usr/lib/security/pam_x.so", true, "logs in"),
         ("etc/ld.so.preload", true, "libraries"),
+        ("usr/share/blocker/policy.d/x.yaml", true, "what Blocker lets other apps do"),
+        ("etc/blocker/policy.d/x.yaml", true, "what Blocker lets other apps do"),
+        ("usr/share/blocker/apps/org.x.App.yaml", false, "a sandbox for org.x.App, which counts once you accept it"),
         ("usr/lib/systemd/system/sshd.service.d/x.conf", true, "changes the service sshd"),
         ("etc/profile.d/x.sh", false, "every shell"),
         ("etc/xdg/autostart/x.desktop", false, "when you log in"),
@@ -829,14 +864,14 @@ fn a_private_file_comes_through_the_api_and_the_token_stays_there() {
     github.private("me/secret");
     let asset = |size| {
         let (name, url) = ("x.deb".to_string(), "http://127.0.0.1:1/nobody".to_string());
-        Asset { id: 7, name, size, digest: None, browser_download_url: url }
+        Asset { id: 7, name, size: Some(size), digest: None, browser_download_url: url }
     };
     let mut got = Vec::new();
     let sha256 = github.download("me/secret", &asset(8), &mut got).unwrap();
     assert_eq!(got, b"the file");
     assert_eq!(sha256, hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"the file")));
     assert_eq!(net.heard(), ["api /repos/me/secret/releases/assets/7 mine", "files /f?once -"]);
-    assert!(why(github.download("me/secret", &asset(7), &mut Vec::new())).contains("larger than GitHub says"));
+    assert!(why(github.download("me/secret", &asset(7), &mut Vec::new())).contains("larger than it should be"));
 }
 
 #[test]
@@ -931,7 +966,7 @@ fn plain_release(files: &[(&str, &str)]) -> Fake {
         forge.release.assets.push(Asset {
             id: 0,
             name: (*name).into(),
-            size: 9,
+            size: Some(9),
             digest: None,
             browser_download_url: url,
         });
@@ -995,9 +1030,12 @@ fn a_list_whose_signature_doesnt_count() {
         assert!(why(update_by_maker(forge)).contains("the releases before were signed with 10FD"));
     };
     let changed = LIST.replace("  chimp", " *chimp");
-    says(&plain_release(&[("SHA256SUMS", &changed), ("SHA256SUMS.asc", LIST_SIGNED)]), "a key that isn't in the");
+    says(
+        &plain_release(&[("SHA256SUMS", &changed), ("SHA256SUMS.asc", LIST_SIGNED)]),
+        "is by 7D913A89F47A6BA647D6562FD9B32DF1A0ED69E7, which isn't in the maintainer's account",
+    );
     let changed = LIST_INSIDE.replace("other.deb", "another.deb");
-    says(&plain_release(&[("SHA256SUMS.asc", &changed)]), "a key that isn't in the maintainer's GitHub account");
+    says(&plain_release(&[("SHA256SUMS.asc", &changed)]), "0ED69E7, which isn't in the maintainer's account");
     says(&plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", "nonsense")]), "SHA256SUMS.asc doesn't count");
     // The maker's key signed this, but as a commit with somebody else's message.
     let (text, signature) =
@@ -1091,4 +1129,141 @@ fn a_key_you_trust_already_needs_nothing_from_github() {
     // Another key than the ones that are known: GitHub is asked as for a new one.
     let forge = fake(CHIMP);
     assert_eq!(ask(&forge, &known[..1]), (Some(KEY.into()), true));
+}
+
+#[test]
+fn what_runs_for_a_newer_tag() {
+    use crate::github::Building;
+    let run = |tag: &str, status: &str, end: &str| {
+        serde_json::json!({"name": format!("CI {tag}"), "head_branch": tag, "status": status, "conclusion": end,
+                           "html_url": format!("https://x/{tag}/{end}")})
+    };
+    let building = |runs: Vec<Value>| {
+        let body = serde_json::json!({"total_count": 1, "workflow_runs": runs}).to_string();
+        let api = serve("api", &Arc::default(), move |path, _| match path.split_once("/git/ref/tags/") {
+            Some((_, name)) if name.starts_with('x') => (404, String::new(), "{}".into()),
+            _ => (200, String::new(), body.clone()),
+        });
+        let github = GitHub::at(&api.address, &api.address, None, Box::new(|_: &str| None)).unwrap();
+        github.building("me/x", &|tag: &str| tag > "v1").unwrap()
+    };
+    let branch = || run("x/base64-0.23", "completed", "failure"); // it sounds newer than v1, but is no tag
+    let old = || [branch(), run("main", "in_progress", ""), run("v1", "completed", "failure")];
+    assert_eq!(building(old().into()), Building::Nothing);
+    let with = |runs: Vec<Value>| building(runs.into_iter().chain(old()).collect());
+    let ended = |end: &str| with(vec![run("v2", "completed", "success"), run("v2", "completed", end)]);
+    assert_eq!(ended("skipped"), Building::Done("v2".into()));
+    assert_eq!(ended("failure"), Building::Failed("v2".into(), "https://x/v2/failure".into()));
+    let runs = vec![run("v2", "completed", "success"), run("v2", "queued", "")];
+    assert_eq!(with(runs), Building::Running("v2".into(), "CI v2".into()));
+}
+
+// ---- other servers ----
+
+/// A GitLab or a Forgejo that nobody has heard of, with one signed package.
+fn elsewhere(gitlab: bool, package: &'static str) -> (Net, crate::forges::Forges, String) {
+    use serde_json::json;
+    let heard = Arc::default();
+    let files = serve("files", &heard, move |path, _| {
+        let signature = include_str!("../tests/data/signed/package.asc");
+        (200, String::new(), if path.contains(".sig") { signature } else { package }.into())
+    });
+    let at = format!("{}/f", files.address);
+    let names = ["chimp-0.10.2%2D1-any.pkg.tar.zst", "chimp-0.10.2%2D1-any.pkg.tar.zst.sig"];
+    let server = serve("server", &heard, move |path, _| {
+        let ok = |body: Value| (200, String::new(), body.to_string());
+        let lab = path.strip_prefix("/api/v4/projects/group%2Fsub%2Fchimp");
+        let forgejo = path.strip_prefix("/api/v1/repos/group/chimp");
+        match (path, gitlab) {
+            ("/group.gpg", _) => (200, String::new(), MAKERS_KEY.into()),
+            ("/api/v4/version", true) => (401, String::new(), r#"{"message": "401 Unauthorized"}"#.into()),
+            ("/api/v1/version", false) => ok(json!({"version": "13.0.1"})),
+            (_, true) if lab == Some("") => ok(json!({"id": 5, "path_with_namespace": "group/sub/chimp"})),
+            (_, true) if lab == Some("/releases/permalink/latest") => {
+                let link = |n: &str| json!({"name": format!("Arch: {n}"), "url": format!("{at}/{n}?inline=false")});
+                ok(json!({"tag_name": "v0.10.2", "assets": {"count": 7, "links": names.map(link)}}))
+            }
+            (_, false) if forgejo == Some("") => {
+                ok(json!({"id": 6, "full_name": "group/chimp", "owner": {"login": "group"}}))
+            }
+            (_, false) if forgejo == Some("/releases/latest") => {
+                let asset = |n: &str| {
+                    let name = n.replace("%2D", "-");
+                    json!({"id": 1, "name": name, "size": 999, "browser_download_url": format!("{at}/{n}")})
+                };
+                ok(json!({"tag_name": "v0.10.2", "assets": names.map(asset)}))
+            }
+            _ => (404, String::new(), "{}".into()),
+        }
+    });
+    let host = server.address.trim_start_matches("http://").to_string();
+    (server, crate::forges::Forges::at(internet(Some("mine")).1, "http"), host)
+}
+
+#[test]
+fn a_signed_package_on_another_server() {
+    for (gitlab, path) in [(true, "group/sub/chimp"), (false, "group/chimp")] {
+        let (net, forges, host) = elsewhere(gitlab, "the package");
+        let repo = format!("{host}/{path}");
+        let offered = with(&forges, &Arch::default(), |d| d.offer(&repo, &Ask::default())).unwrap();
+        assert_eq!((offered.repo.full_name.as_str(), offered.level()), (repo.as_str(), Level::Signed));
+        assert_eq!(offered.repo.owner.login, format!("{host}/group"), "whose keys count is a question for its server");
+        assert_eq!(offered.signer.unwrap().fingerprint, MAKER);
+        assert_eq!(offered.packages[0].meta.version, "0.10.2-1");
+        assert!(net.heard().iter().all(|line| line.ends_with(" -")), "no token goes there");
+
+        let f = Followed { repo, id: offered.repo.id, ..by_maker(&fake(CHIMP)) };
+        let old = arch([("chimp", "0.10.0-1")]);
+        assert_eq!(with(&forges, &old, |d| d.newer(&f)).unwrap().unwrap().0, "0.10.2");
+        assert_eq!(with(&forges, &old, |d| d.update(&f, MAKERS_KEY)).unwrap()[0].level, Level::Signed);
+        assert!(!net.heard().iter().any(|line| line.contains(".gpg")), "the key you accepted counts");
+
+        let (_net, forges, host) = elsewhere(gitlab, "another package");
+        let repo = format!("{host}/{path}");
+        let said = why(with(&forges, &old, |d| d.offer(&repo, &Ask::default())));
+        assert!(said.contains("there is no checksum for chimp-0.10.2-1-any.pkg.tar.zst to compare it with"), "{said}");
+        assert!(why(with(&forges, &old, |d| d.update(&Followed { repo, ..f }, MAKERS_KEY))).contains("signed"));
+    }
+}
+
+#[test]
+fn a_server_that_has_no_such_project_or_is_something_else() {
+    let (_net, forges, host) = elsewhere(true, "");
+    assert!(why(forges.repo(&format!("{host}/group/other"))).contains("there is no public project group/other on"));
+    let page = serve("page", &Arc::default(), |_, _| (200, String::new(), "<html>".into()));
+    let host = page.address.trim_start_matches("http://").to_string();
+    assert!(why(forges.repo(&format!("{host}/a/b"))).contains("is neither GitHub nor a GitLab or Forgejo server"));
+    assert!(forges.repo("me/open").is_ok(), "and names without a server are GitHub's");
+}
+
+#[test]
+fn whose_repository_it_is() {
+    let owner = crate::forges::owner;
+    assert_eq!((owner("jo/x").as_str(), owner("gitlab.com/jo/sub/x").as_str()), ("jo", "gitlab.com/jo"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::at(dir.path().join("tagalong")).unwrap();
+    store.put(Followed { repo: "gitlab.com/jo/x".into(), ..by_maker(&fake(CHIMP)) }, None).unwrap();
+    assert!(store.trusted("jo").is_empty(), "jo on GitHub may be somebody else");
+    assert_eq!(store.trusted("gitlab.com/jo"), [("gitlab.com/jo/x", MAKER)]);
+}
+
+#[test]
+fn a_list_of_checksums_with_folders() {
+    let name = "chimp-0.10.2-1-any.pkg.tar.zst";
+    let right = LIST.split(' ').next().unwrap();
+    let wrong = "0".repeat(64);
+    let release = |list: &str| plain_release(&[("release.sha256", list)]);
+    assert!(offer(&release(&format!("{right}  arch/{name}\n"))).is_ok());
+    assert!(
+        why(offer(&release(&format!("{wrong}  ./{name}\n")))).contains("doesn't match the release's release.sha256")
+    );
+    let two = format!("{right}  arch/{name}\n{wrong}  old/{name}\n");
+    assert_eq!(offer(&release(&two)).unwrap().level(), Level::Checksum, "which of them is meant isn't known");
+}
+
+#[test]
+fn a_key_from_a_file() {
+    assert_eq!(key_in(MAKERS_KEY).unwrap().fingerprint, MAKER);
+    assert!(why(key_in("no key")).contains("there is no OpenPGP key in it"));
+    assert!(why(key_in(KEYS)).contains("more than one key"));
 }

@@ -120,6 +120,21 @@ pub fn tidy_fingerprint(text: &str) -> Result<String> {
     Ok(hex)
 }
 
+/// The key in a file, as its maintainer publishes it.
+pub fn key_in(armored: &str) -> Result<Signer> {
+    let (mut keys, _) =
+        SignedPublicKey::from_armor_many(armored.as_bytes()).context("there is no OpenPGP key in it")?;
+    let key = keys.next().context("there is no OpenPGP key in it")??;
+    ensure!(keys.next().is_none(), "there is more than one key in it");
+    key.verify_bindings()?;
+    let name = key.details.users.first().map(|u| String::from_utf8_lossy(u.id.id()).into_owned());
+    Ok(Signer {
+        fingerprint: fingerprint(&key.primary_key),
+        name: name.unwrap_or_default(),
+        armored: key.to_armored_string(None.into())?,
+    })
+}
+
 trait Signed {
     fn by(&self, key: &impl VerifyingKey) -> bool;
 }
@@ -152,6 +167,19 @@ pub fn who_signed_text(text: &str, keys: &str) -> Result<(String, Option<Signer>
     Ok((message.signed_text(), by))
 }
 
+/// Which key a signature says it is by. Good for a message, and for nothing else.
+pub fn claimed_key(signature: &[u8]) -> Option<String> {
+    let of = |s: &pgp::packet::Signature| {
+        let long = s.issuer_fingerprint().first().map(|f| f.to_string());
+        long.or_else(|| s.issuer_key_id().first().map(|id| id.to_string())).map(|id| id.to_uppercase())
+    };
+    if let Ok((beside, _)) = DetachedSignature::from_reader_single(signature) {
+        return of(&beside.signature);
+    }
+    let (message, _) = CleartextSignedMessage::from_string(std::str::from_utf8(signature).ok()?).ok()?;
+    message.signatures().first().and_then(of)
+}
+
 /// Which of the keys signed it. Subkeys count for their key, if it vouches for them.
 fn who_signed(signed: &impl Signed, keys: &str) -> Result<Option<Signer>> {
     // An account without keys has a block with only a note in it.
@@ -182,8 +210,16 @@ fn who_signed(signed: &impl Signed, keys: &str) -> Result<Option<Signer>> {
 
 /// Reads a tag and checks its signature against `keys` (armored). With a pinned key, only that one counts.
 pub fn check_tag(name: &str, tag: &TagRef, keys: &str, pinned: Option<&str>) -> Result<TagCheck> {
-    let TagRef::Annotated(tag) = tag else {
-        return Ok(TagCheck::Unsigned(format!("the tag {name} is only a name for a commit, so nobody signed it")));
+    let tag = match tag {
+        TagRef::Annotated(tag) => tag,
+        TagRef::Light => {
+            return Ok(TagCheck::Unsigned(format!("the tag {name} is only a name for a commit, so nobody signed it")));
+        }
+        TagRef::Useless(server) => {
+            return Ok(TagCheck::Unsigned(format!(
+                "nobody signed the files, and {server} can't say which tag they belong to"
+            )));
+        }
     };
     if tag.signature.is_empty() {
         return Ok(TagCheck::Unsigned(format!("the tag {name} isn't signed")));
@@ -210,7 +246,7 @@ pub fn check_tag(name: &str, tag: &TagRef, keys: &str, pinned: Option<&str>) -> 
             Some(key) => bail!("the tag {name} isn't signed with the key you trust for this repository ({key})"),
             None => {
                 return Ok(TagCheck::Unsigned(format!(
-                    "the tag {name} is signed with a key that isn't in the maintainer's GitHub account"
+                    "the tag {name} is signed with a key that isn't in the maintainer's account"
                 )));
             }
         }

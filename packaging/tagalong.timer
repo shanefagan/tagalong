@@ -1,5 +1,5 @@
 [Unit]
-Description=Look for new releases of the GitHub repositories you follow, once a day
+Description=Look for new releases of the repositories you follow, once a day
 
 [Timer]
 OnCalendar=daily

@@ -5,7 +5,7 @@
 Name:           tagalong
 Version:        %{version}
 Release:        %{release}
-Summary:        Follows GitHub repositories and installs their signed packages
+Summary:        Follows repositories and installs their signed packages
 License:        MIT
 URL:            https://github.com/shanefagan/tagalong
 AutoReqProv:    no

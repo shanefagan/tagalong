@@ -12,7 +12,7 @@ version=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c 'imp
 release=1
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct 2>/dev/null || date +%s)
 export SOURCE_DATE_EPOCH
-about="Follows GitHub repositories and installs their signed packages"
+about="Follows repositories and installs their signed packages"
 url=https://github.com/shanefagan/tagalong
 maintainer="Shane Fagan <shane@performativenonsense.com>"
 

@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Owner {
     pub login: String,
 }
@@ -31,7 +31,9 @@ pub struct Asset {
     #[serde(default)]
     pub id: u64,
     pub name: String,
-    pub size: u64,
+    /// GitLab doesn't say.
+    #[serde(default)]
+    pub size: Option<u64>,
     #[serde(default)]
     pub digest: Option<String>,
     pub browser_download_url: String,
@@ -63,10 +65,31 @@ pub enum TagRef {
     Annotated(Tag),
     /// Only a name for a commit: there is nothing in it to sign.
     Light,
+    /// This kind of server has nothing that would link a file to a tag, whoever signed it.
+    Useless(&'static str),
+}
+
+/// What GitHub is doing about a tag that has no release yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Building {
+    /// It can't be asked.
+    Unknown,
+    /// There is no newer tag, or nothing runs for it.
+    Nothing,
+    /// Everything that ran for this tag went well.
+    Done(String),
+    /// The tag, and the workflow that runs for it.
+    Running(String, String),
+    /// The tag, and where to read what went wrong.
+    Failed(String, String),
 }
 
 /// Where releases come from. The tests have one made of files.
 pub trait Forge {
+    /// Who says all this, for messages.
+    fn name(&self, _repo: &str) -> String {
+        "GitHub".into()
+    }
     fn repo(&self, repo: &str) -> Result<Repo>;
     /// The name of the newest release, from GitHub's website: unlike the rest, that isn't counted.
     fn latest_tag(&self, repo: &str) -> Result<Option<String>>;
@@ -74,11 +97,18 @@ pub trait Forge {
     fn tag(&self, repo: &str, name: &str) -> Result<TagRef>;
     /// The signed statements about a file, as Sigstore bundles.
     fn attestations(&self, repo: &str, sha256: &str) -> Result<Vec<Value>>;
-    /// The OpenPGP keys of an account.
-    fn keys(&self, login: &str) -> Result<String>;
+    /// The OpenPGP keys of an account on the server that has this repository.
+    fn keys(&self, repo: &str, login: &str) -> Result<String>;
     /// Writes the file and returns its SHA-256.
     fn download(&self, repo: &str, asset: &Asset, to: &mut dyn Write) -> Result<String>;
+    /// What happens about the newest tag that `wanted` picks.
+    fn building(&self, _repo: &str, _wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
+        Ok(Building::Unknown)
+    }
 }
+
+/// Where a server doesn't say how large a file is.
+const LARGEST: u64 = 4 << 30;
 
 /// GitHub wants to know who asks, and there is no token, or not any more. Only you can do something about it.
 #[derive(Debug)]
@@ -96,7 +126,7 @@ type Find = Box<dyn Fn(&str) -> Option<String>>;
 
 pub struct GitHub {
     runtime: tokio::runtime::Runtime,
-    client: reqwest::Client,
+    pub client: reqwest::Client,
     api: String,
     site: String,
     /// From the environment. It is used for everything.
@@ -105,6 +135,8 @@ pub struct GitHub {
     find: Find,
     found: RefCell<HashMap<String, Option<String>>>,
     private: RefCell<HashSet<String>>,
+    /// Whether something that a workflow ran for is a tag, by repository and name.
+    tags: RefCell<HashMap<(String, String), bool>>,
 }
 
 /// What GitHub knows about a token.
@@ -134,8 +166,8 @@ impl GitHub {
             .read_timeout(Duration::from_secs(30))
             .https_only(api.starts_with("https://"))
             .build()?;
-        let (found, private) = (RefCell::default(), RefCell::default());
-        Ok(Self { runtime, client, api: api.into(), site: site.into(), token, find, found, private })
+        let (found, private, tags) = (RefCell::default(), RefCell::default(), RefCell::default());
+        Ok(Self { runtime, client, api: api.into(), site: site.into(), token, find, found, private, tags })
     }
 
     fn is_private(&self, repo: &str) -> bool {
@@ -235,6 +267,35 @@ impl GitHub {
         })
     }
 
+    /// Writes what comes, up to the size that was announced, and returns its SHA-256.
+    pub fn receive(&self, ask: reqwest::RequestBuilder, asset: &Asset, to: &mut dyn Write) -> Result<String> {
+        self.block_on(async {
+            let answer = ask.send().await.and_then(reqwest::Response::error_for_status);
+            let mut answer = answer.map_err(reqwest::Error::without_url)?;
+            let (mut hash, mut size) = (Sha256::new(), 0);
+            while let Some(part) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
+                size += part.len() as u64;
+                if size > asset.size.unwrap_or(LARGEST) {
+                    bail!("{} is larger than it should be", asset.name);
+                }
+                hash.update(&part);
+                to.write_all(&part)?;
+            }
+            Ok(hex::encode(hash.finalize()))
+        })
+        .with_context(|| format!("{} can't be downloaded", asset.name))
+    }
+
+    fn is_tag(&self, repo: &str, name: &str) -> Result<bool> {
+        let key = (repo.to_string(), name.to_string());
+        if let Some(known) = self.tags.borrow().get(&key) {
+            return Ok(*known);
+        }
+        let found = matches!(self.api::<Value>(repo, &format!("/git/ref/tags/{name}"))?, Answer::Found(_));
+        self.tags.borrow_mut().insert(key, found);
+        Ok(found)
+    }
+
     fn turned_away(&self, repo: &str, status: u16, sso: bool) -> SignIn {
         let owner = owner(repo);
         let (which, new) = match self.token {
@@ -271,7 +332,12 @@ fn used_up(again: Option<u64>) -> String {
 /// The tag at the end of `https://github.com/owner/name/releases/tag/v1.2`.
 pub fn tag_in(address: &str) -> Option<String> {
     let (_, tag) = address.split_once("/releases/tag/")?;
-    let (mut out, mut rest) = (Vec::new(), tag.as_bytes());
+    decoded(tag).filter(|t| !t.is_empty())
+}
+
+/// `x%2F1.0` as it was meant.
+pub fn decoded(text: &str) -> Option<String> {
+    let (mut out, mut rest) = (Vec::new(), text.as_bytes());
     while let [first, more @ ..] = rest {
         let code = more.get(..2).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
         match (first, code) {
@@ -285,7 +351,7 @@ pub fn tag_in(address: &str) -> Option<String> {
             }
         }
     }
-    String::from_utf8(out).ok().filter(|t| !t.is_empty())
+    String::from_utf8(out).ok()
 }
 
 impl Forge for GitHub {
@@ -377,7 +443,7 @@ impl Forge for GitHub {
         })
     }
 
-    fn keys(&self, login: &str) -> Result<String> {
+    fn keys(&self, _repo: &str, login: &str) -> Result<String> {
         self.block_on(async {
             let answer = self.client.get(format!("{}/{login}.gpg", self.site)).send().await?;
             match answer.status().as_u16() {
@@ -398,20 +464,43 @@ impl Forge for GitHub {
         } else {
             self.client.get(&asset.browser_download_url)
         };
-        self.block_on(async {
-            let answer = ask.send().await.and_then(reqwest::Response::error_for_status);
-            let mut answer = answer.map_err(reqwest::Error::without_url)?;
-            let (mut hash, mut size) = (Sha256::new(), 0);
-            while let Some(part) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
-                size += part.len() as u64;
-                if size > asset.size {
-                    bail!("{} is larger than GitHub says", asset.name);
-                }
-                hash.update(&part);
-                to.write_all(&part)?;
+        self.receive(ask, asset, to)
+    }
+
+    fn building(&self, repo: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
+        #[derive(Deserialize)]
+        struct Runs {
+            workflow_runs: Vec<Run>,
+        }
+        #[derive(Deserialize)]
+        struct Run {
+            name: Option<String>,
+            head_branch: Option<String>,
+            status: String,
+            conclusion: Option<String>,
+            html_url: String,
+        }
+        let Answer::Found(Runs { workflow_runs: runs }) = self.api(repo, "/actions/runs?event=push&per_page=30")?
+        else {
+            return Ok(Building::Unknown);
+        };
+        // The newest comes first. What it calls the branch may be a tag, and it doesn't say which.
+        let mut newest = None;
+        for name in runs.iter().filter_map(|r| r.head_branch.as_deref()).filter(|b| wanted(b)) {
+            if self.is_tag(repo, name)? {
+                newest = Some(name.to_string());
+                break;
             }
-            Ok(hex::encode(hash.finalize()))
+        }
+        let Some(tag) = newest else { return Ok(Building::Nothing) };
+        let for_it: Vec<&Run> = runs.iter().filter(|r| r.head_branch.as_deref() == Some(&tag)).collect();
+        if let Some(run) = for_it.iter().find(|r| r.status != "completed") {
+            return Ok(Building::Running(tag, run.name.clone().unwrap_or_default()));
+        }
+        let fine = |r: &&&Run| matches!(r.conclusion.as_deref(), Some("success" | "skipped" | "neutral"));
+        Ok(match for_it.iter().find(|r| !fine(r)) {
+            Some(run) => Building::Failed(tag, run.html_url.clone()),
+            None => Building::Done(tag),
         })
-        .with_context(|| format!("{} can't be downloaded", asset.name))
     }
 }

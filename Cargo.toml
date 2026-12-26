@@ -1,9 +1,9 @@
 [package]
 name = "tagalong"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
-description = "Follows GitHub repositories you choose and hands their signed packages to pacman, apt or dnf"
+description = "Follows repositories on GitHub, GitLab and Codeberg, and installs their signed packages"
 license = "MIT"
 repository = "https://github.com/shanefagan/tagalong"
 

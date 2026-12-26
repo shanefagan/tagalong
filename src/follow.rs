@@ -77,16 +77,21 @@ struct Sums {
 }
 
 impl Sums {
+    /// The checksum of a file. The list may have it in a folder (`deb/app_amd64.deb`), but only in one.
     fn of(&self, file: &str) -> Option<&str> {
-        self.files.iter().find(|(_, name)| name == file).map(|(sha256, _)| sha256.as_str())
+        let last = |name: &str| name.rsplit('/').next() == Some(file);
+        let mut found = self.files.iter().filter(|(_, name)| last(name)).map(|(sha256, _)| sha256.as_str());
+        let first = found.next()?;
+        found.all(|other| other == first).then_some(first)
     }
 }
 
-/// `SHA256SUMS`, `checksums.txt`, `app_1.2_checksums.txt`
+/// `SHA256SUMS`, `checksums.txt`, `app_1.2_checksums.txt`, `release.sha256`
 fn is_sums(name: &str) -> bool {
     let name = name.to_lowercase();
     let name = name.trim_end_matches(".txt");
     ["sha256sums", "sha256sum", "checksums"].iter().any(|end| name.ends_with(end))
+        || name.strip_suffix(".sha256").is_some_and(|of| !of.contains('.')) // release.sha256, and not app.deb.sha256
 }
 
 /// The file that this one is a signature of.
@@ -101,6 +106,9 @@ fn checksum(line: &str) -> Option<(String, String)> {
     let name = name.trim_start().trim_start_matches('*').trim_start_matches("./");
     (fine && !name.is_empty()).then(|| (sha256.to_lowercase(), name.to_string()))
 }
+
+/// A list of checksums or a signature isn't larger than this.
+const SMALL: u64 = 1 << 20;
 
 pub struct Desk<'a> {
     pub forge: &'a dyn Forge,
@@ -141,19 +149,43 @@ fn no_release(repo: &Repo) -> String {
     format!("{} has no release{hint}", repo.full_name)
 }
 
-/// `owner/name`, also from an address.
+/// `owner/name` on GitHub, `gitlab.com/group/name` elsewhere, from an address in any shape.
 pub fn repo_name(text: &str) -> Result<String> {
-    let name = text.trim().trim_end_matches('/').trim_end_matches(".git");
-    let name = name.split_once("github.com/").map_or(name, |(_, rest)| rest);
-    let parts: Vec<&str> = name.split('/').collect();
+    let text = text.trim();
+    let name = match (text.split_once("://"), text.split_once('@')) {
+        (Some(("ssh", rest)), _) => {
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = host.rsplit('@').next().unwrap_or_default();
+            format!("{}/{path}", host.split(':').next().unwrap_or_default()) // the port is for ssh
+        }
+        (Some((_, rest)), _) => rest.split_once('@').map_or(rest, |(_, rest)| rest).to_string(),
+        (None, Some((_, rest))) => rest.replacen(':', "/", 1), // git@github.com:owner/name.git
+        (None, None) => text.to_string(),
+    };
+    let name = name.split(['?', '#']).next().unwrap_or_default();
+    let name = name.split("/-/").next().unwrap_or_default(); // pages of a project on GitLab
+    let mut parts: Vec<&str> = name.trim_end_matches('/').split('/').collect();
+    let host = if parts[0].contains('.') { parts.remove(0).trim_start_matches("www.") } else { "github.com" };
+    // the rest of an address on GitHub, or on Forgejo; a project on GitLab may be in a group of a group
+    let pages = ["releases", "tags", "src", "issues", "pulls", "actions", "wiki"];
+    let end = match host {
+        "github.com" | "codeberg.org" => 2,
+        _ => parts.iter().skip(2).position(|p| pages.contains(p)).map_or(parts.len(), |at| at + 2),
+    };
+    parts.truncate(end);
+    if let Some(last) = parts.last_mut() {
+        *last = last.trim_end_matches(".git");
+    }
     let fine = |p: &str| {
         !p.is_empty() && !p.starts_with('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
     };
+    let server = |h: &str| h.split(':').all(fine) && h.matches(':').count() < 2;
     ensure!(
-        parts.len() >= 2 && parts[..2].iter().all(|p| fine(p)),
-        "{text:?} is no repository; it looks like owner/name"
+        parts.len() >= 2 && parts.iter().all(|p| fine(p)) && server(host),
+        "{text:?} is no repository; it looks like owner/name, or gitlab.com/owner/name"
     );
-    Ok(format!("{}/{}", parts[0], parts[1]))
+    let path = parts.join("/");
+    Ok(if host == "github.com" { path } else { format!("{host}/{path}") })
 }
 
 impl Desk<'_> {
@@ -185,8 +217,9 @@ impl Desk<'_> {
     /// The list of checksums in a release, and who signed it.
     fn sums(&self, case: &Case) -> Result<Option<Sums>> {
         let small = |asset: &Asset| {
-            ensure!(asset.size <= 1 << 20, "{} is too large for a list of checksums", asset.name);
+            ensure!(asset.size.is_none_or(|s| s <= SMALL), "{} is too large for a list of checksums", asset.name);
             let mut out = Vec::new();
+            let asset = &Asset { size: asset.size.or(Some(SMALL)), ..asset.clone() };
             let sha256 = self.forge.download(&case.repo.full_name, asset, &mut out)?;
             ensure!(asset.sha256().is_none_or(|s| s == sha256), "{} isn't the file that was uploaded", asset.name);
             Ok(out)
@@ -219,7 +252,13 @@ impl Desk<'_> {
                     break;
                 }
                 Ok(Some(signer)) => why = format!("{name} is by another key ({})", signer.fingerprint),
-                Ok(None) => why = format!("{name} is by a key that isn't in the maintainer's GitHub account"),
+                Ok(None) => {
+                    let key = proof::claimed_key(&data).unwrap_or_else(|| "a key".into());
+                    why = format!(
+                        "{name} is by {key}, which isn't in the maintainer's account (if they publish it somewhere \
+                         else, --key also takes a file)"
+                    );
+                }
                 Err(e) => why = format!("{name} doesn't count: {e:#}"),
             }
         }
@@ -237,7 +276,8 @@ impl Desk<'_> {
     /// The keys that count: the one you trust, or for a new repository those in the maintainer's account.
     fn keys<'c>(&self, case: &'c Case) -> Result<&'c str> {
         if case.keys.get().is_none() {
-            let _ = case.keys.set(self.forge.keys(case.signer.unwrap_or(&case.repo.owner.login))?);
+            let login = case.signer.unwrap_or(&case.repo.owner.login);
+            let _ = case.keys.set(self.forge.keys(&case.repo.full_name, login)?);
         }
         Ok(case.keys.get().expect("just set"))
     }
@@ -283,7 +323,7 @@ impl Desk<'_> {
     }
 
     /// Downloads a file unless it is there, and compares it with the checksums there are.
-    fn fetch(&self, case: &Case, asset: &Asset) -> Result<(PathBuf, String)> {
+    fn fetch(&self, case: &Case, asset: &Asset, signed: bool) -> Result<(PathBuf, String)> {
         let fine = |s: &str| !s.contains(['/', '\0', '\n']) && !s.starts_with(['.', '-']);
         ensure!(fine(&asset.name), "{:?} is no name for a file", asset.name);
         let (repo, tag) = (&case.repo.full_name, &case.release.tag_name);
@@ -292,13 +332,13 @@ impl Desk<'_> {
         let path = dir.join(&asset.name);
         let listed = case.sums.as_ref().and_then(|s| Some((s, s.of(&asset.name)?)));
         ensure!(
-            listed.is_some() || asset.sha256().is_some(),
+            signed || listed.is_some() || asset.sha256().is_some(),
             "there is no checksum for {} to compare it with",
             asset.name
         );
 
         let sha256 = match std::fs::read(&path).map(|d| hex::encode(Sha256::digest(d))) {
-            Ok(have) if asset.sha256() == Some(have.as_str()) => have,
+            Ok(have) if asset.sha256().or(listed.map(|(_, said)| said)) == Some(have.as_str()) => have,
             _ => {
                 let part = dir.join("download.part");
                 let sha256 = self.forge.download(repo, asset, &mut std::fs::File::create(&part)?)?;
@@ -317,8 +357,9 @@ impl Desk<'_> {
 
     /// Who signed this one file, if there is a signature next to it.
     fn signer_of(&self, case: &Case, signature: &Asset, path: &Path) -> Result<Option<Signer>> {
-        ensure!(signature.size <= 1 << 16, "{} is too large for a signature", signature.name);
+        ensure!(signature.size.is_none_or(|s| s <= SMALL), "{} is too large for a signature", signature.name);
         let mut data = Vec::new();
+        let signature = &Asset { size: signature.size.or(Some(SMALL)), ..signature.clone() };
         self.forge.download(&case.repo.full_name, signature, &mut data)?;
         let file = std::fs::read(path)?;
         let found = self.with_keys(case, |keys| proof::who_signed_file(&file, &data, keys), Option::is_some)?;
@@ -334,14 +375,18 @@ impl Desk<'_> {
         if by.is_none() && beside.is_empty() {
             self.tag(case)?; // before anything is downloaded
         }
-        let (path, sha256) = self.fetch(case, asset)?;
+        let (path, sha256) = self.fetch(case, asset, !beside.is_empty())?;
         for signature in beside {
             by = by.or(self.signer_of(case, signature, &path)?);
         }
         let (level, by) = match by {
             Some(by) => (Level::Signed, Some(by)),
             None => match self.tag(case)? {
-                TagCheck::Unsigned(_) => (Level::Checksum, None),
+                TagCheck::Unsigned(why) => {
+                    let compared = sums.is_some() || asset.sha256().is_some();
+                    ensure!(compared, "{why}, and there is no checksum for {} to compare it with", asset.name);
+                    (Level::Checksum, None)
+                }
                 signed @ TagCheck::Signed { by, .. } => {
                     let (repo, tag) = (&case.repo, &case.release.tag_name);
                     let level = proof::check_file(self.forge, repo, tag, signed, &asset.name, &sha256, self.trust()?)?;
@@ -398,7 +443,7 @@ impl Desk<'_> {
         (case.signer, case.pinned, case.known) = (ask.signer, ask.key, ask.known);
         case.sums = self.sums(&case)?;
         let repo = &case.repo;
-        let own = repo.full_name.split('/').nth(1).unwrap_or_default().to_lowercase();
+        let own = repo.full_name.rsplit('/').next().unwrap_or_default().to_lowercase();
         let packages = self.collect(&case, |names| {
             if !packages.is_empty() {
                 return Ok(packages.to_vec());

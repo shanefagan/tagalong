@@ -1,8 +1,10 @@
-//! tagalong follows GitHub repositories you choose, checks who made their packages, and hands them to
+//! tagalong follows repositories you choose, on GitHub and elsewhere, checks who made their packages, and hands them to
 //! your distribution's package manager.
 
+mod blocker;
 mod brings;
 mod follow;
+mod forges;
 mod github;
 mod package;
 mod proof;
@@ -14,14 +16,18 @@ mod tests;
 use std::cell::OnceCell;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
+use serde_json::json;
+
 use crate::follow::{Ask, Checked, Desk, repo_name};
-use crate::github::{GitHub, SignIn};
+use crate::forges::Forges;
+use crate::github::{Building, GitHub, SignIn};
 use crate::package::{Family, System, upstream};
-use crate::proof::{Level, Trust, tidy_fingerprint};
+use crate::proof::{Level, Trust, key_in, tidy_fingerprint};
 use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store, cache_dir, config_dir};
 
@@ -29,7 +35,11 @@ use crate::store::{Followed, Store, cache_dir, config_dir};
 const UPDATES: u8 = 10;
 
 #[derive(Parser)]
-#[command(version, about = "Follows GitHub repositories and installs their signed packages", max_term_width = 100)]
+#[command(
+    version,
+    about = "Follows repositories on GitHub and elsewhere, and installs their signed packages",
+    max_term_width = 100
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -39,26 +49,29 @@ struct Cli {
 enum Command {
     /// Say what a repository's packages would bring to this system, without following or installing it
     Look {
-        /// owner/name, or the address on GitHub
+        /// owner/name on GitHub, or an address: gitlab.com/owner/name
         repo: String,
         /// Only this package, where a release has several (can be repeated)
         #[arg(long = "package", value_name = "NAME")]
         packages: Vec<String>,
+        /// For programs
+        #[arg(long)]
+        json: bool,
     },
     /// Follow a repository, and install its package if it isn't there
     Add {
-        /// owner/name, or the address on GitHub
+        /// owner/name on GitHub, or an address: gitlab.com/owner/name
         repo: String,
-        /// The fingerprint of the maintainer's key, if you know it (from their README, say)
+        /// The fingerprint of the maintainer's key, if you know it (from their README, say), or a file with the key
         #[arg(long)]
         key: Option<String>,
-        /// The GitHub account whose key signs the tags, if it isn't the owner's
+        /// The account whose key signs, if it isn't the owner's
         #[arg(long, value_name = "ACCOUNT")]
         signer: Option<String>,
         /// Only this package, where a release has several (can be repeated)
         #[arg(long = "package", value_name = "NAME")]
         packages: Vec<String>,
-        /// Accept releases that nobody signed. Whoever gets into the GitHub account can then install anything
+        /// Accept releases that nobody signed. Whoever gets into the maintainer's account can then install anything
         #[arg(long)]
         allow_unsigned: bool,
         /// Only follow it; don't install or update anything now
@@ -70,6 +83,9 @@ enum Command {
         /// Also show a notification, for the timer
         #[arg(long)]
         notify: bool,
+        /// For programs
+        #[arg(long, conflicts_with = "notify")]
+        json: bool,
     },
     /// Check and install newer releases
     Update {
@@ -78,9 +94,19 @@ enum Command {
         /// Download and check everything, but install nothing
         #[arg(long)]
         dry_run: bool,
+        /// Wait until the newer release is there, for so many minutes at most (30 if you don't say).
+        /// For your own project, after you pushed a tag
+        #[arg(long, value_name = "MINUTES", num_args = 0..=1, require_equals = true, default_missing_value = "30", requires = "repos")]
+        wait: Option<u64>,
     },
     /// Show what you follow and whose key you trust for it
-    List,
+    List {
+        /// For programs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a skill for AI coding agents: how to publish packages for tagalong, and how to test them
+    Skill,
     /// Stop following a repository. Its packages stay installed
     Remove { repo: String },
     /// Keep a token from GitHub that reads somebody's private repositories. It is used for nothing else
@@ -172,18 +198,22 @@ fn show_all(all: &brings::Brings) {
 
 /// The keys you trust for the owner of this repository.
 fn known_keys(store: &Store, repo: &str) -> Vec<String> {
-    let mut ids: Vec<&str> =
-        store.trusted(repo.split('/').next().unwrap_or_default()).iter().map(|(_, k)| *k).collect();
+    let mut ids: Vec<&str> = store.trusted(&forges::owner(repo)).iter().map(|(_, k)| *k).collect();
     ids.sort_unstable();
     ids.dedup();
     ids.into_iter().filter_map(|id| store.key(id).ok()).collect()
 }
 
-fn install(packages: &[Checked], downloads: &std::path::Path) -> Result<bool> {
+fn install(packages: &[Checked], desk: &Desk, new: bool) -> Result<bool> {
     let files: Vec<_> = packages.iter().map(|p| (p.sha256.clone(), p.path.clone())).collect();
     let done = package::hand_over(&files)?;
     if done {
-        follow::clean(downloads);
+        if blocker::is_here() {
+            let contents = packages.iter().filter_map(|p| desk.system.contents(&p.path).ok());
+            let apps: Vec<String> = contents.flat_map(|c| brings::Brings::of(&c).app_ids).collect();
+            blocker::tell(&apps, new);
+        }
+        follow::clean(&desk.downloads);
         let here = std::env::current_exe().unwrap_or_default();
         if packages.iter().any(|p| p.meta.name == "tagalong") && !here.starts_with("/usr/bin") {
             println!("tagalong is in /usr/bin now. This was another one, which isn't updated: {}", here.display());
@@ -191,6 +221,78 @@ fn install(packages: &[Checked], downloads: &std::path::Path) -> Result<bool> {
         }
     }
     Ok(done)
+}
+
+/// What `look` finds, for programs.
+fn look_json(offer: &follow::Offer, desk: &Desk) -> Result<String> {
+    let mut packages = Vec::new();
+    for p in &offer.packages {
+        let brings = brings::Brings::of(&desk.system.contents(&p.path)?);
+        let words = |root: bool| -> Vec<&str> {
+            brings.findings.iter().filter(|f| f.root == root).map(|f| f.words.as_str()).collect()
+        };
+        packages.push(json!({
+            "name": p.meta.name, "version": p.meta.version, "sha256": p.sha256, "proof": p.level,
+            "as_root": words(true), "in_your_session": words(false), "apps": brings.apps,
+            "commands": brings.commands, "script": brings.script,
+        }));
+    }
+    let signer = offer.signer.as_ref().map(|s| json!({"fingerprint": s.fingerprint, "name": s.name}));
+    let out = json!({
+        "repo": offer.repo.full_name, "tag": offer.tag, "signer": signer, "why_unsigned": offer.unsigned,
+        "packages": packages,
+    });
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
+/// Waits until a repository has a newer release, and says meanwhile what is happening. If there is one already, but
+/// a workflow runs for an even newer tag, it waits for that.
+fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
+    let start = Instant::now();
+    let have = f.packages.iter().find_map(|p| desk.system.installed(p).ok().flatten()).unwrap_or_default();
+    ensure!(!have.is_empty(), "nothing of {0} is installed, so there is nothing to update: tagalong add {0}", f.repo);
+    let first = desk.newer(f)?.map(|(new, _)| new);
+    let than = first.as_deref().unwrap_or(upstream(&have)).to_string();
+    let newer = |tag: &str| desk.system.newer(package::tag_version(tag), &than).unwrap_or(false);
+    let (mut said, mut failed, mut next, mut quiet) = (String::new(), None, Instant::now(), false);
+    loop {
+        // GitHub counts this question, so it is asked less often than whether there is a release
+        if Instant::now() >= next {
+            next = Instant::now() + Duration::from_secs(60);
+            // right after a push, it may not know the new tag yet
+            let soon = Instant::now() + Duration::from_secs(15);
+            let now = match desk.forge.building(&f.repo, &newer).unwrap_or(Building::Unknown) {
+                Building::Failed(tag, page) if failed.as_ref() == Some(&page) => {
+                    bail!("there won't be a release of {} {tag}, because a workflow failed: {page}", f.repo)
+                }
+                Building::Failed(tag, page) => {
+                    (failed, next) = (Some(page), soon);
+                    format!("{} {tag}: a workflow failed. Looking whether there is a newer tag", f.repo)
+                }
+                Building::Running(tag, name) => format!("{} {tag}: {name} is running", f.repo),
+                Building::Done(tag) => format!("{} {tag}: it's built, and not published yet", f.repo),
+                Building::Unknown if first.is_some() => return Ok(()),
+                Building::Nothing if first.is_some() && quiet => return Ok(()),
+                Building::Nothing if first.is_some() => {
+                    (quiet, next) = (true, soon);
+                    format!("{} {than} is there. Looking whether a newer one is on its way", f.repo)
+                }
+                Building::Nothing if start.elapsed() > Duration::from_secs(180) => {
+                    bail!("{} has nothing newer than {than}, and nothing runs for a newer tag", f.repo)
+                }
+                Building::Unknown | Building::Nothing => format!("{}: waiting for something newer than {than}", f.repo),
+            };
+            if now != said {
+                println!("{now}");
+                said = now;
+            }
+        }
+        ensure!(start.elapsed() < most, "{} still has no newer release after {} minutes", f.repo, most.as_secs() / 60);
+        std::thread::sleep(Duration::from_secs(5));
+        if desk.newer(f)?.is_some_and(|(new, _)| first.as_ref() != Some(&new)) {
+            return Ok(());
+        }
+    }
 }
 
 fn tell(title: &str, text: &str) {
@@ -203,7 +305,9 @@ fn tell(title: &str, text: &str) {
 /// The owner in `owner`, `owner/name` or an address.
 fn owner_name(text: &str) -> Result<String> {
     let whole = if text.contains('/') { text.to_string() } else { format!("{text}/x") };
-    Ok(repo_name(&whole)?.split('/').next().unwrap_or_default().to_string())
+    let owner = forges::owner(&repo_name(&whole)?);
+    ensure!(!owner.contains('/'), "private repositories are only supported on GitHub for now");
+    Ok(owner)
 }
 
 fn login(github: &GitHub, owner: &str) -> Result<u8> {
@@ -252,9 +356,14 @@ fn run(command: Command) -> Result<u8> {
     }
     let mut store = Store::open()?;
     let secrets = Secrets::at(config_dir()?, true);
-    let github = GitHub::new(Box::new(move |owner| secrets.find(owner)))?;
+    let forges = Forges::new(GitHub::new(Box::new(move |owner| secrets.find(owner)))?);
+    let github = &forges.github;
     match &command {
-        Command::Login { owner } => return login(&github, owner),
+        Command::Skill => {
+            print!("{}", include_str!("../skills/tagalong/SKILL.md"));
+            return Ok(0);
+        }
+        Command::Login { owner } => return login(github, owner),
         Command::Logout { owner } => return logout(owner),
         _ => {}
     }
@@ -264,24 +373,28 @@ fn run(command: Command) -> Result<u8> {
     let family = Family::detect()?;
     let cache = cache_dir()?;
     let desk = Desk {
-        forge: &github,
+        forge: &forges,
         family,
         system: &family,
         machine: std::env::consts::ARCH,
         downloads: cache.join("files"),
-        fetch_trust: Box::new(|| Trust::fetch(&github, &cache.join("trust"))),
+        fetch_trust: Box::new(|| Trust::fetch(github, &cache.join("trust"))),
         trust: OnceCell::new(),
     };
     match command {
-        Command::InstallChecked { .. } | Command::Login { .. } | Command::Logout { .. } => {
+        Command::InstallChecked { .. } | Command::Login { .. } | Command::Logout { .. } | Command::Skill => {
             unreachable!("handled above")
         }
-        Command::Look { repo, packages } => {
+        Command::Look { repo, packages, json } => {
             let offer = {
                 let name = repo_name(&repo)?;
                 let known = known_keys(&store, &name);
                 desk.offer(&name, &Ask { packages: &packages, known: &known, ..Ask::default() })?
             };
+            if json {
+                println!("{}", look_json(&offer, &desk)?);
+                return Ok(0);
+            }
             println!("{} {}", offer.repo.full_name, offer.tag);
             for p in &offer.packages {
                 println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
@@ -301,8 +414,15 @@ fn run(command: Command) -> Result<u8> {
         }
         Command::Add { repo, key, signer, packages, allow_unsigned, no_install } => {
             let name = repo_name(&repo)?;
-            let key = key.as_deref().map(tidy_fingerprint).transpose()?;
-            let known = known_keys(&store, &name);
+            let mut known = known_keys(&store, &name);
+            let key = match key {
+                Some(file) if std::path::Path::new(&file).is_file() => {
+                    let found = key_in(&std::fs::read_to_string(&file)?).with_context(|| file.clone())?;
+                    known.push(found.armored);
+                    Some(found.fingerprint)
+                }
+                other => other.as_deref().map(tidy_fingerprint).transpose()?,
+            };
             let ask_for = Ask { signer: signer.as_deref(), key: key.as_deref(), packages: &packages, known: &known };
             let offer = desk.offer(&name, &ask_for)?;
             println!("{} {}", offer.repo.full_name, offer.tag);
@@ -328,7 +448,8 @@ fn run(command: Command) -> Result<u8> {
                     }
                     if key.is_none() && !known && same.is_empty() {
                         println!(
-                            "  GitHub says this key is the maintainer's. Compare it with their website if you can."
+                            "  {} says this key is the maintainer's. Compare it with their website if you can.",
+                            desk.forge.name(&offer.repo.full_name)
                         );
                         if !ask("Trust this key for this repository from now on?", "give the key with --key")? {
                             return Ok(1);
@@ -340,7 +461,7 @@ fn run(command: Command) -> Result<u8> {
                     bail!("{}, but you trust a key for it. Remove it first if that's right", offer.unsigned)
                 }
                 None if !allow_unsigned => bail!(
-                    "{}. Whoever gets into the GitHub account could replace it. To accept that for this repository: --allow-unsigned",
+                    "{}. Whoever gets into the maintainer's account could replace it. To accept that for this repository: --allow-unsigned",
                     offer.unsigned
                 ),
                 None => println!("  ⚠ Not signed: {}", offer.unsigned),
@@ -360,16 +481,20 @@ fn run(command: Command) -> Result<u8> {
             if new.is_empty() || no_install {
                 return Ok(0);
             }
-            Ok(u8::from(!install(&new, &desk.downloads)?))
+            Ok(u8::from(!install(&new, &desk, true)?))
         }
-        Command::Check { notify } => {
+        Command::Check { notify, json } => {
             let (mut found, mut failed, mut turned_away) = (Vec::new(), false, Vec::new());
+            let mut rows = Vec::new();
             for f in &store.repos {
                 match desk.newer(f) {
                     Ok(None) => {}
                     Ok(Some((new, have))) => {
-                        println!("{} {} -> {new}", f.repo, upstream(&have));
-                        found.push(format!("{} {new}", f.repo.split('/').nth(1).unwrap_or(&f.repo)));
+                        if !json {
+                            println!("{} {} -> {new}", f.repo, upstream(&have));
+                        }
+                        rows.push(json!({"repo": f.repo, "installed": upstream(&have), "newest": new}));
+                        found.push(format!("{} {new}", f.repo.rsplit('/').next().unwrap_or(&f.repo)));
                     }
                     Err(e) => {
                         eprintln!("tagalong: {}: {e:#}", f.repo);
@@ -388,7 +513,9 @@ fn run(command: Command) -> Result<u8> {
                 // otherwise there would just be no updates any more
                 tell("Private repositories can't be checked", &turned_away.join("\n"));
             }
-            if store.repos.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if store.repos.is_empty() {
                 println!("You follow nothing yet: tagalong add owner/name");
             } else if found.is_empty() && !failed {
                 println!("Everything you follow is up to date.");
@@ -401,10 +528,15 @@ fn run(command: Command) -> Result<u8> {
                 UPDATES
             })
         }
-        Command::Update { repos, dry_run } => {
+        Command::Update { repos, dry_run, wait } => {
             let names = repos.iter().map(|r| repo_name(r)).collect::<Result<Vec<_>>>()?;
             for n in &names {
                 ensure!(store.get(n).is_some(), "you don't follow {n}");
+            }
+            if let Some(minutes) = wait {
+                for f in names.iter().filter_map(|n| store.get(n)) {
+                    wait_for(&desk, f, Duration::from_secs(60 * minutes))?;
+                }
             }
             let (mut all, mut failed) = (Vec::new(), false);
             for f in
@@ -441,12 +573,25 @@ fn run(command: Command) -> Result<u8> {
                 }
             } else if dry_run {
                 println!("Checked, not installed.");
-            } else if !install(&all, &desk.downloads)? {
+            } else if !install(&all, &desk, false)? {
                 failed = true;
             }
             Ok(u8::from(failed))
         }
-        Command::List => {
+        Command::List { json: true } => {
+            let mut rows = Vec::new();
+            for f in &store.repos {
+                let mut packages = Vec::new();
+                for p in &f.packages {
+                    packages.push(json!({"name": p, "installed": family.installed(p)?}));
+                }
+                rows.push(json!({"repo": f.repo, "private": f.private, "packages": packages, "key": f.key,
+                                 "signed_by": f.signed_by, "proof": f.proof}));
+            }
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+            Ok(0)
+        }
+        Command::List { json: false } => {
             if store.repos.is_empty() {
                 println!("You follow nothing yet: tagalong add owner/name");
             }
