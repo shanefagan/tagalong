@@ -1,5 +1,6 @@
-# A signed tag such as v1.2.3 is checked and packaged by ci.yml, and published as a release with a statement from
-# GitHub about the commit and the workflow that each file was built from.
+# A signed tag such as v1.2.3 is checked and packaged by ci.yml, and becomes the draft of a release with a statement
+# from GitHub about the commit and the workflow that each file was built from. `just sign v1.2.3` on the maintainer's
+# computer signs the files and publishes it: the key isn't here.
 name: Release
 
 on:
@@ -38,11 +39,12 @@ jobs:
       - uses: actions/attest-build-provenance@8beda2b7ed98355c0e97c0a63bec38ae472e66c4 # v4
         with:
           subject-path: release/*
-      - name: Publish
+      - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --force --depth=1 origin "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           git tag --list "$GITHUB_REF_NAME" --format='%(contents:subject)%0a%0a%(contents:body)' > notes.md
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "tagalong ${GITHUB_REF_NAME#v}" --notes-file notes.md release/*
+          echo "::notice::To sign and publish it, on your computer: just sign $GITHUB_REF_NAME"
