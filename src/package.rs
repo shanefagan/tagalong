@@ -425,6 +425,43 @@ pub fn tag_version(tag: &str) -> &str {
     digits().find(starts).or_else(|| digits().next()).map_or(tag, |at| &tag[at..])
 }
 
+/// What comes before the version in a tag, without a `v`: a repository may release several things.
+pub fn tag_prefix(tag: &str) -> &str {
+    let before = tag.strip_suffix(tag_version(tag)).unwrap_or_default();
+    before.strip_suffix(['v', 'V']).unwrap_or(before)
+}
+
+/// Whether a version says that it isn't finished: `2.0-rc.1`, `2.0b3`, `27.0.0-alpha.0.5`. Maintainers forget to tell the
+/// server, or call one the latest.
+pub fn is_unfinished(version: &str) -> bool {
+    let words = ["alpha", "beta", "rc", "pre", "preview", "dev", "nightly", "snapshot", "canary"];
+    let version = version.to_lowercase();
+    let mut letters = version.split(|c: char| !c.is_ascii_alphabetic());
+    // Python's 1.0a1 and 1.0b2, but not OpenSSL's 1.1.1b or a build like 1.2-b1234
+    let short = version
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && matches!(w[1], b'a' | b'b') && w[2].is_ascii_digit());
+    short || letters.any(|w| words.contains(&w))
+}
+
+/// Whether a version belongs to a series: 1.9.5 and 1.9 to `1.9`, but not 1.91.
+pub fn is_in_series(version: &str, series: &str) -> bool {
+    version.strip_prefix(series).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The first two numbers of a version.
+pub fn series(version: &str) -> String {
+    let numbers = version.split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or_default();
+    numbers.split('.').take(2).collect::<Vec<_>>().join(".")
+}
+
+/// Whether it is the date of a release, as in `2024.1`.
+pub fn is_date(version: &str) -> bool {
+    let first = version.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+    first.parse::<u64>().is_ok_and(|n| n >= 1900)
+}
+
 /// A package's version without the packager's part: `1:0.40.1-1` is `0.40.1`.
 pub fn upstream(version: &str) -> &str {
     let version = version.split_once(':').map_or(version, |(_, v)| v);

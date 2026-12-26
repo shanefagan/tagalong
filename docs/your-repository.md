@@ -1,7 +1,7 @@
 # What tagalong expects of a repository
 
 For maintainers who want `tagalong add https://…/you/project` to work, and for coding agents who set it up for them.
-Everything here is what version 0.3 checks, no more and no less.
+Everything here is what version 0.4 checks, no more and no less.
 
 - [In short](#in-short)
 - [The release](#the-release)
@@ -27,7 +27,15 @@ and as good a proof as the one before. So decide on a way, and keep it.
 
 ## The release
 
-- tagalong takes the release that the website shows as *latest*. Drafts and pre-releases don't count.
+- tagalong takes the release with the **highest version** among the last ones, and not simply the one that came out
+  last. So a 1.9.5 for those who stay with the old version can come out after 2.1 without getting in the way.
+  - Drafts and pre-releases don't count, and neither does a version that says it isn't finished (`-rc.1`, `-beta`,
+    `-alpha` …), whatever the website calls it. If you have no others, the latest one of those is taken.
+  - If the repository releases several things, only tags like that of the latest release are compared: `app-v1.2` with
+    `app-v1.1`, not with `lib-v5.0`. So mark the release of the main one as latest.
+  - "The last ones" are the ten newest in GitHub's feed of releases, and twenty elsewhere.
+- **If you support several versions at a time,** people can stay with one: `tagalong add … --series 1.9` takes every
+  1.9.x. That works best if the tags are complete versions, as in `v1.9.5`.
 - It has to be whole when it appears. Upload to a draft, then publish: `gh release create` with the files does that.
 - On GitHub, turn on *immutable releases* in the repository's settings. Then nobody can exchange a file afterwards,
   whoever gets into your account.
@@ -228,6 +236,7 @@ For a program or an agent, `--json` has the same:
 | | |
 |---|---|
 | `tag` | the release it found |
+| `passed_over` | what the server calls the latest release, if that is another one |
 | `signer` | `fingerprint` and `name` of the key, or `null` |
 | `why_unsigned` | what is missing, if `signer` is `null` |
 | `packages[].proof` | `signed`, `build`, `release` or `checksum` |

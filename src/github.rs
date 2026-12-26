@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -50,6 +50,10 @@ impl Asset {
 pub struct Release {
     pub tag_name: String,
     pub assets: Vec<Asset>,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub draft: bool,
 }
 
 /// An annotated tag: the text that was signed, and the signature.
@@ -91,9 +95,12 @@ pub trait Forge {
         "GitHub".into()
     }
     fn repo(&self, repo: &str) -> Result<Repo>;
-    /// The name of the newest release, from GitHub's website: unlike the rest, that isn't counted.
+    /// The release that the server calls the latest. Often that is only the one that came out last, see
+    /// `Desk::newest`. GitHub's website tells it, and unlike the rest, that isn't counted.
     fn latest_tag(&self, repo: &str) -> Result<Option<String>>;
-    fn latest(&self, repo: &str) -> Result<Option<Release>>;
+    /// The tags of the last releases, or of `many`. Some may be pre-releases, or have no release. Only many are counted.
+    fn recent(&self, repo: &str, many: bool) -> Result<Vec<String>>;
+    fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>>;
     fn tag(&self, repo: &str, name: &str) -> Result<TagRef>;
     /// The signed statements about a file, as Sigstore bundles.
     fn attestations(&self, repo: &str, sha256: &str) -> Result<Vec<Value>>;
@@ -148,6 +155,9 @@ impl std::error::Error for SignIn {}
 
 type Find = Box<dyn Fn(&str) -> Option<String>>;
 
+/// When a release was asked for, and whether it was there.
+type Asked = (Instant, Option<Release>);
+
 pub struct GitHub {
     runtime: tokio::runtime::Runtime,
     pub client: reqwest::Client,
@@ -162,6 +172,8 @@ pub struct GitHub {
     /// Whether something that a workflow ran for is a tag, by repository and name.
     tags: RefCell<HashMap<(String, String), bool>>,
     looks: Cell<u64>,
+    /// Releases that were asked for already, by repository and tag, and when.
+    releases: RefCell<HashMap<(String, String), Asked>>,
     /// Whose newest release was looked up already.
     seen: RefCell<HashSet<String>>,
 }
@@ -210,6 +222,7 @@ impl GitHub {
             private,
             tags,
             looks: Cell::new(0),
+            releases: RefCell::default(),
             seen: RefCell::default(),
         })
     }
@@ -333,6 +346,13 @@ impl GitHub {
         .with_context(|| format!("{} can't be downloaded", asset.name))
     }
 
+    fn latest_by_api(&self, repo: &str) -> Result<Option<String>> {
+        Ok(match self.api::<Release>(repo, "/releases/latest")? {
+            Answer::Found(r) => Some(r.tag_name),
+            Answer::Missing => None,
+        })
+    }
+
     /// Without a token, GitHub gives the same answer to the same question for a minute or two. So where a new one is
     /// wanted, the question has to be another one.
     fn another(&self) -> u64 {
@@ -345,7 +365,7 @@ impl GitHub {
         if let Some(known) = self.tags.borrow().get(&key) {
             return Ok(*known);
         }
-        let found = matches!(self.api::<Value>(repo, &format!("/git/ref/tags/{name}"))?, Answer::Found(_));
+        let found = matches!(self.api::<Value>(repo, &format!("/git/ref/tags/{}", encoded(name)))?, Answer::Found(_));
         self.tags.borrow_mut().insert(key, found);
         Ok(found)
     }
@@ -401,6 +421,20 @@ pub fn tag_in(address: &str) -> Option<String> {
     decoded(tag).filter(|t| !t.is_empty())
 }
 
+/// The tags in GitHub's feed of releases. What the maintainer wrote about a release is in there too, but escaped.
+pub fn tags_in(feed: &str) -> Vec<String> {
+    let links = feed.lines().filter(|l| l.trim_start().starts_with("<link rel=\"alternate\""));
+    links.filter_map(|l| tag_in(l.split_once("href=\"")?.1.split('"').next()?)).collect()
+}
+
+/// A tag in an address: only what would end the path there is written differently.
+pub fn encoded(tag: &str) -> String {
+    tag.chars().fold(String::new(), |out, c| match c {
+        '%' | '#' | '?' | ' ' => format!("{out}%{:02X}", c as u32),
+        _ => out + &c.to_string(),
+    })
+}
+
 /// `x%2F1.0` as it was meant.
 pub fn decoded(text: &str) -> Option<String> {
     let (mut out, mut rest) = (Vec::new(), text.as_bytes());
@@ -424,7 +458,7 @@ impl Forge for GitHub {
     fn latest_tag(&self, repo: &str) -> Result<Option<String>> {
         if self.is_private(repo) {
             // the website only shows it to a browser that is signed in
-            return Ok(self.latest(repo)?.map(|r| r.tag_name));
+            return self.latest_by_api(repo);
         }
         let (status, address) = self.block_on(async {
             let mut page = format!("{}/{repo}/releases/latest", self.site);
@@ -436,7 +470,7 @@ impl Forge for GitHub {
         })?;
         match status {
             200 => Ok(tag_in(&address)),
-            404 if self.may_be_private(repo) => Ok(self.latest(repo)?.map(|r| r.tag_name)),
+            404 if self.may_be_private(repo) => self.latest_by_api(repo),
             404 => Err(self.no_such(repo)),
             other => bail!("GitHub answered {other}"),
         }
@@ -454,11 +488,40 @@ impl Forge for GitHub {
         Ok(r)
     }
 
-    fn latest(&self, repo: &str) -> Result<Option<Release>> {
-        Ok(match self.api(repo, "/releases/latest")? {
+    fn recent(&self, repo: &str, many: bool) -> Result<Vec<String>> {
+        if many || self.is_private(repo) {
+            let page = if many { "/releases?per_page=100" } else { "/releases?per_page=20" };
+            let Answer::Found(list) = self.api::<Vec<Release>>(repo, page)? else { return Ok(Vec::new()) };
+            return Ok(list.into_iter().filter(|r| !r.prerelease && !r.draft).map(|r| r.tag_name).collect());
+        }
+        self.block_on(async {
+            let mut page = format!("{}/{repo}/releases.atom", self.site);
+            if !self.seen.borrow_mut().insert(page.clone()) {
+                page = format!("{page}?look={}", self.another());
+            }
+            let answer = self.client.get(page).send().await.context("GitHub can't be reached")?;
+            match answer.status().as_u16() {
+                200 => Ok(tags_in(&text(answer).await?)),
+                404 => Ok(Vec::new()),
+                other => bail!("GitHub answered {other}"),
+            }
+        })
+    }
+
+    fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>> {
+        let key = (repo.to_string(), tag.to_string());
+        if let Some((when, known)) = self.releases.borrow().get(&key) {
+            // one that wasn't there may have come since; but this question is counted
+            if known.is_some() || when.elapsed() < Duration::from_secs(180) {
+                return Ok(known.clone());
+            }
+        }
+        let found = match self.api::<Release>(repo, &format!("/releases/tags/{}", encoded(tag)))? {
             Answer::Found(r) => Some(r),
             Answer::Missing => None,
-        })
+        };
+        self.releases.borrow_mut().insert(key, (Instant::now(), found.clone()));
+        Ok(found)
     }
 
     fn tag(&self, repo: &str, name: &str) -> Result<TagRef> {
@@ -481,7 +544,7 @@ impl Forge for GitHub {
             payload: Option<String>,
             signature: Option<String>,
         }
-        let Answer::Found(Ref { object }) = self.api(repo, &format!("/git/ref/tags/{name}"))? else {
+        let Answer::Found(Ref { object }) = self.api(repo, &format!("/git/ref/tags/{}", encoded(name)))? else {
             bail!("{repo} has no tag {name}");
         };
         if object.kind != "tag" {

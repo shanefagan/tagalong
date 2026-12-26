@@ -58,6 +58,15 @@ From 0.3.0 on, there is a signature next to each package. `gpg --verify FILE.sig
 (`curl https://github.com/shanefagan.gpg | gpg --import`). If the `.sig` lies next to the package, pacman checks it as
 well, and wants the key in its own keyring for that.
 
+### Several versions at the same time
+
+Many projects look after more than one version. What GitHub or GitLab call the *latest* release is then often only the
+last one that came out, such as 1.9.5 a week after 2.1. tagalong goes by the version instead, and leaves out what
+isn't finished yet.
+
+To stay with an older version that still gets updates, say so: `tagalong add ADDRESS --series 1.9` takes 1.9.6 when it
+comes, but not 2.2. Add it again without `--series` to move on.
+
 ## What is checked
 
 Your package manager checks what comes from a repository, but hardly what you give it as a file. apt doesn't look for

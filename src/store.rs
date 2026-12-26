@@ -19,6 +19,9 @@ pub struct Followed {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
     pub packages: Vec<String>,
+    /// You stay with these versions, as in `1.9`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
     /// The fingerprint of the key that signs its tags. None: you allowed it without a signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,

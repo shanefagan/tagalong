@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::follow::repo_name;
-use crate::github::{Asset, Building, Forge, GitHub, Owner, Release, Repo, TagRef, decoded, json, text};
+use crate::github::{Asset, Building, Forge, GitHub, Owner, Release, Repo, TagRef, decoded, encoded, json, text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -69,6 +69,9 @@ struct Project {
 struct LabRelease {
     tag_name: String,
     assets: LabAssets,
+    /// It has a date in the future.
+    #[serde(default)]
+    upcoming_release: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +95,15 @@ fn file_name(link: &Link) -> String {
     let path = link.url.split(['?', '#']).next().unwrap_or_default();
     let last = path.rsplit('/').next().unwrap_or_default();
     if is_file(title) || last.is_empty() { title.to_string() } else { decoded(last).unwrap_or_default() }
+}
+
+impl From<LabRelease> for Release {
+    fn from(r: LabRelease) -> Self {
+        let asset =
+            |l: Link| Asset { id: l.id, name: file_name(&l), size: None, digest: None, browser_download_url: l.url };
+        let assets = r.assets.links.into_iter().map(asset).collect();
+        Self { tag_name: r.tag_name, assets, prerelease: r.upcoming_release, draft: false }
+    }
 }
 
 impl Forges {
@@ -191,28 +203,37 @@ impl Forge for Forges {
     fn latest_tag(&self, repo: &str) -> Result<Option<String>> {
         match split(repo) {
             (GITHUB, path) => self.github.latest_tag(path),
-            _ => Ok(self.latest(repo)?.map(|r| r.tag_name)),
+            _ => Ok(self.recent(repo, false)?.into_iter().next()),
         }
     }
 
-    fn latest(&self, repo: &str) -> Result<Option<Release>> {
+    fn recent(&self, repo: &str, many: bool) -> Result<Vec<String>> {
+        let (host, path) = split(repo);
+        let page = if many { 50 } else { 20 }; // Forgejo doesn't give more
+        let list: Vec<Release> = match self.kind(host)? {
+            Kind::GitHub => return self.github.recent(path, many),
+            Kind::Forgejo => {
+                let page = format!("/api/v1/repos/{path}/releases?draft=false&pre-release=false&limit={page}");
+                self.json(host, &page)?.unwrap_or_default()
+            }
+            Kind::GitLab => {
+                let page = format!("{}/releases?per_page={page}", Self::lab_path(path));
+                let list: Vec<LabRelease> = self.json(host, &page)?.unwrap_or_default();
+                list.into_iter().map(Release::from).collect()
+            }
+        };
+        Ok(list.into_iter().filter(|r| !r.draft && !r.prerelease).map(|r| r.tag_name).collect())
+    }
+
+    fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>> {
         let (host, path) = split(repo);
         match self.kind(host)? {
-            Kind::GitHub => self.github.latest(path),
-            Kind::Forgejo => self.json(host, &format!("/api/v1/repos/{path}/releases/latest")),
+            Kind::GitHub => self.github.release(path, tag),
+            Kind::Forgejo => self.json(host, &format!("/api/v1/repos/{path}/releases/tags/{}", encoded(tag))),
             Kind::GitLab => {
-                let found: Option<LabRelease> =
-                    self.json(host, &format!("{}/releases/permalink/latest", Self::lab_path(path)))?;
-                Ok(found.map(|r| {
-                    let asset = |l: Link| Asset {
-                        id: l.id,
-                        name: file_name(&l),
-                        size: None,
-                        digest: None,
-                        browser_download_url: l.url,
-                    };
-                    Release { tag_name: r.tag_name, assets: r.assets.links.into_iter().map(asset).collect() }
-                }))
+                let tag = encoded(tag).replace('/', "%2F");
+                let found: Option<LabRelease> = self.json(host, &format!("{}/releases/{tag}", Self::lab_path(path)))?;
+                Ok(found.map(Release::from))
             }
         }
     }

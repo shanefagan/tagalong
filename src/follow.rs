@@ -10,7 +10,7 @@ use crate::brings::{Brings, Finding};
 use crate::forges::GITHUB;
 use crate::github::{Asset, Forge, Release, Repo, TagRef};
 use crate::keys::{self, Signer};
-use crate::package::{Family, Meta, System, tag_version, upstream};
+use crate::package::{Family, Meta, System, is_date, is_in_series, is_unfinished, tag_prefix, tag_version, upstream};
 use crate::proof::{self, Level, TagCheck, Trust};
 use crate::store::Followed;
 use crate::words::plain;
@@ -36,6 +36,8 @@ pub struct Ask<'a> {
     pub packages: &'a [String],
     /// Keys you trust for other repositories of the same owner.
     pub known: &'a [String],
+    /// Stay with these versions, as in `1.9`.
+    pub series: Option<&'a str>,
 }
 
 /// One release while it is looked at. What isn't needed isn't asked.
@@ -160,6 +162,8 @@ pub struct Offer {
     pub signer: Option<Signer>,
     /// Why nobody can be named, if so.
     pub unsigned: String,
+    /// What the server calls the latest release, if this isn't it.
+    pub passed_over: Option<String>,
     pub packages: Vec<Checked>,
 }
 
@@ -250,16 +254,71 @@ impl Desk<'_> {
         Ok(Fresh { armored: keys::renewed(armored, id, &others)?, in_account, missing })
     }
 
-    /// The newest release. Its words end up in the terminal and in names of files.
-    fn release(&self, repo: &Repo) -> Result<Release> {
-        let release = self.forge.latest(&repo.full_name)?.with_context(|| no_release(repo))?;
+    /// The tag of the newest release by its version, and what the server calls the latest one.
+    ///
+    /// That is often only the one that came out last: 1.9.5 for those who stay with an old version, a week after 2.1.
+    /// `have` is the version you have, if any: nothing is asked about a release that isn't newer.
+    fn newest(&self, repo: &str, have: Option<&str>, series: Option<&str>) -> Result<Option<(String, String)>> {
+        let Some(latest) = self.forge.latest_tag(repo)? else { return Ok(None) };
+        let version = tag_version(&latest);
+        let newer = |a: &str, b: &str| self.system.newer(a, b).unwrap_or(false);
+        let fits = |tag: &str| series.is_none_or(|s| is_in_series(tag_version(tag), s));
+        let mut recent = self.forge.recent(repo, false).unwrap_or_default();
+        if !fits(&latest) && !recent.iter().any(|tag| fits(tag)) {
+            recent = self.forge.recent(repo, true)?;
+        }
+        // Somebody who has an unfinished version wants the next one, too
+        let settled = !have.is_some_and(is_unfinished);
+        let good = fits(&latest) && !(settled && is_unfinished(version));
+        let mut better: Vec<String> = Vec::new();
+        for tag in recent {
+            let its = tag_version(&tag);
+            let alike = tag_prefix(&tag) == tag_prefix(&latest) && is_date(its) == is_date(version);
+            let finished = !settled || !is_unfinished(its);
+            let ahead = (!good || newer(its, version)) && have.is_none_or(|have| newer(its, have));
+            if tag != latest && fits(&tag) && alike && finished && ahead {
+                let at = better.iter().position(|b| newer(its, tag_version(b))).unwrap_or(better.len());
+                better.insert(at, tag);
+            }
+        }
+        // It may be a tag without a release, or a pre-release
+        for tag in better.into_iter().take(5) {
+            if self.forge.release(repo, &tag)?.is_some_and(|r| !r.prerelease && !r.draft) {
+                return Ok(Some((tag, latest)));
+            }
+        }
+        Ok(fits(&latest).then(|| (latest.clone(), latest)))
+    }
+
+    /// The newest release, and what the server calls the latest if that is another one. The words of a release end up in
+    /// the terminal and in names of files.
+    fn release(&self, repo: &Repo, have: Option<&str>, series: Option<&str>) -> Result<(Release, Option<String>)> {
+        let none = || match series {
+            Some(series) => format!("{} has no release {series} among the last ones", repo.full_name),
+            None => no_release(repo),
+        };
+        let (tag, latest) = self.newest(&repo.full_name, have, series)?.with_context(none)?;
+        let release = self.forge.release(&repo.full_name, &tag)?.with_context(|| no_release(repo))?;
+        let passed_over = Some(latest).filter(|latest| *latest != release.tag_name).map(|tag| plain(&tag));
         let fine = |s: &str| !s.is_empty() && plain(s) == s;
         ensure!(fine(&release.tag_name), "{} has a release with an odd tag: {:?}", repo.full_name, release.tag_name);
         for name in release.assets.iter().map(|a| &a.name) {
             let file = fine(name) && !name.contains('/') && !name.starts_with(['.', '-']);
             ensure!(file, "{name:?} in {} is no name for a file", release.tag_name);
         }
-        Ok(release)
+        Ok((release, passed_over))
+    }
+
+    /// What is installed of these packages. The oldest decides: an update may have stopped halfway.
+    fn oldest(&self, packages: &[String]) -> Result<Option<String>> {
+        let mut have: Option<String> = None;
+        for p in packages {
+            let Some(v) = self.system.installed(p)? else { continue };
+            if have.as_deref().map_or(Ok(true), |h| self.system.newer(h, &v))? {
+                have = Some(v);
+            }
+        }
+        Ok(have)
     }
 
     fn files<'r>(&self, repo: &str, release: &'r Release) -> Result<Vec<&'r Asset>> {
@@ -509,7 +568,7 @@ impl Desk<'_> {
     pub fn offer(&self, name: &str, ask: &Ask) -> Result<Offer> {
         let packages = ask.packages;
         let repo = self.forge.repo(name)?;
-        let release = self.release(&repo)?;
+        let (release, passed_over) = self.release(&repo, None, ask.series)?;
         self.files(&repo.full_name, &release)?; // before anything else is asked
         let mut case = Case::new(repo, release);
         (case.signer, case.pinned, case.known) = (ask.signer, ask.key, ask.known);
@@ -564,26 +623,16 @@ impl Desk<'_> {
                 unsigned = format!("{unsigned}; and {why}");
             }
         }
-        Ok(Offer { repo: case.repo, tag: case.release.tag_name, signer, unsigned, packages })
+        Ok(Offer { repo: case.repo, tag: case.release.tag_name, signer, unsigned, passed_over, packages })
     }
 
     /// The version of the newest release and the one you have, if it is newer. Nothing is checked yet.
     pub fn newer(&self, f: &Followed) -> Result<Option<(String, String)>> {
-        let Some(tag) = self.forge.latest_tag(&f.repo)? else { return Ok(None) };
-        let mut have: Option<String> = None;
-        for p in &f.packages {
-            let Some(v) = self.system.installed(p)? else { continue };
-            // the oldest decides: an update may have stopped halfway
-            if have.as_deref().map_or(Ok(true), |h| self.system.newer(h, &v))? {
-                have = Some(v);
-            }
-        }
+        // removed by hand: it isn't brought back
+        let Some(have) = self.oldest(&f.packages)? else { return Ok(None) };
+        let Some((tag, _)) = self.newest(&f.repo, Some(upstream(&have)), f.series.as_deref())? else { return Ok(None) };
         let version = tag_version(&tag);
-        let newer = match &have {
-            None => false, // removed by hand: it isn't brought back
-            Some(have) => self.system.newer(version, upstream(have))?,
-        };
-        Ok(newer.then(|| (plain(version), have.unwrap_or_default())))
+        Ok(self.system.newer(version, upstream(&have))?.then(|| (plain(version), have)))
     }
 
     /// Checks a newer release as strictly as the first one.
@@ -594,7 +643,8 @@ impl Desk<'_> {
             "{} is another repository now than the one you followed. If that's right, remove it and add it again",
             f.repo
         );
-        let release = self.release(&repo)?;
+        let have = self.oldest(&f.packages)?;
+        let (release, _) = self.release(&repo, have.as_deref().map(upstream), f.series.as_deref())?;
         let mut case = Case::new(repo, release);
         (case.pinned, case.followed) = (f.key.as_deref(), Some(f));
         let _ = case.keys.set(keys.to_string());

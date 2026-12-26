@@ -73,6 +73,9 @@ enum Command {
         /// Only this package, where a release has several (can be repeated)
         #[arg(long = "package", value_name = "NAME")]
         packages: Vec<String>,
+        /// Stay with a series that still gets updates: `--series 1.9` takes 1.9.5, but not 2.0
+        #[arg(long)]
+        series: Option<String>,
         /// Accept releases that nobody signed. Whoever gets into the maintainer's account can then install anything
         #[arg(long)]
         allow_unsigned: bool,
@@ -211,8 +214,8 @@ fn run(command: Command) -> Result<u8> {
     let mut session = Session { desk, store };
     match command {
         Command::Look { repo, packages, json } => session.look(&repo, &packages, json),
-        Command::Add { repo, key, signer, packages, allow_unsigned, no_install } => {
-            let new = commands::New { key, signer, packages, allow_unsigned, no_install };
+        Command::Add { repo, key, signer, packages, series, allow_unsigned, no_install } => {
+            let new = commands::New { key, signer, packages, series, allow_unsigned, no_install };
             session.add(&repo, &new)
         }
         Command::Check { notify, json } => session.check(notify, json),

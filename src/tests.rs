@@ -41,6 +41,8 @@ struct Fake {
     tag: TagRef,
     attestations: Vec<Value>,
     keys: String,
+    /// The tags of the last releases.
+    recent: Vec<String>,
     /// What the public server for keys has.
     published: Option<String>,
     /// What a download turns out to be, if not what GitHub says.
@@ -66,6 +68,7 @@ fn fake(json: &str) -> Fake {
         tag,
         attestations: d["attestations"].as_array().unwrap().clone(),
         keys: KEYS.into(),
+        recent: Vec::new(),
         published: None,
         sent: HashMap::new(),
         asked: RefCell::default(),
@@ -93,9 +96,15 @@ impl Forge for Fake {
         self.asked.borrow_mut().push("website");
         Ok(Some(self.release.tag_name.clone()))
     }
-    fn latest(&self, _: &str) -> Result<Option<Release>> {
-        self.asked.borrow_mut().push("latest");
-        Ok(Some(self.release.clone()))
+    fn recent(&self, _: &str, many: bool) -> Result<Vec<String>> {
+        self.asked.borrow_mut().push(if many { "many" } else { "recent" });
+        Ok(self.recent.iter().take(if many { 100 } else { 10 }).cloned().collect())
+    }
+    fn release(&self, _: &str, tag: &str) -> Result<Option<Release>> {
+        self.asked.borrow_mut().push("release");
+        let (name, prerelease) = (tag.trim_end_matches("(early)"), tag.ends_with("(early)"));
+        let there = !tag.ends_with("(none)");
+        Ok(there.then(|| Release { tag_name: name.into(), prerelease, ..self.release.clone() }))
     }
     fn tag(&self, _: &str, _: &str) -> Result<TagRef> {
         Ok(self.tag.clone())
@@ -182,6 +191,7 @@ fn followed(forge: &Fake, proof: Level) -> Followed {
         id: forge.repo.id,
         private: false,
         packages: vec![package],
+        series: None,
         key: Some(KEY.into()),
         signed_by: None,
         account: None,
@@ -370,7 +380,7 @@ fn the_check_uses_none_of_githubs_questions_and_skips_what_was_removed() {
     let system = arch([("chimp", "0.10.0-1")]);
     let found = with(&forge, &system, |d| d.newer(&f)).unwrap().unwrap();
     assert_eq!(found, ("0.10.2".into(), "0.10.0-1".into()));
-    assert_eq!(*forge.asked.borrow(), ["website"]); // which GitHub doesn't count
+    assert_eq!(*forge.asked.borrow(), ["website", "recent"]); // which GitHub doesn't count
     assert!(with(&forge, &Arch::default(), |d| d.newer(&f)).unwrap().is_none());
 }
 
@@ -1296,14 +1306,24 @@ fn elsewhere(gitlab: bool, package: &'static str) -> (Net, crate::forges::Forges
             ("/api/v4/version", true) => (401, String::new(), r#"{"message": "401 Unauthorized"}"#.into()),
             ("/api/v1/version", false) => ok(json!({"version": "13.0.1"})),
             (_, true) if lab == Some("") => ok(json!({"id": 5, "path_with_namespace": "group/sub/chimp"})),
-            (_, true) if lab == Some("/releases/permalink/latest") => {
+            (_, true) if lab == Some("/releases?per_page=20") => {
+                // as gitlab-runner has them: the first is the one that came out last
+                let release =
+                    |tag: &str, later: bool| json!({"tag_name": tag, "upcoming_release": later, "assets": {}});
+                let tags = [("v0.99.0", true), ("v0.9.9", false), ("v0.10.2", false), ("v0.10.1", false)];
+                ok(tags.iter().map(|(tag, later)| release(tag, *later)).collect())
+            }
+            (_, true) if lab == Some("/releases/v0.10.2") => {
                 let link = |n: &str| json!({"name": format!("Arch: {n}"), "url": format!("{at}/{n}?inline=false")});
                 ok(json!({"tag_name": "v0.10.2", "assets": {"count": 7, "links": names.map(link)}}))
             }
             (_, false) if forgejo == Some("") => {
                 ok(json!({"id": 6, "full_name": "group/chimp", "owner": {"login": "group"}}))
             }
-            (_, false) if forgejo == Some("/releases/latest") => {
+            (_, false) if forgejo == Some("/releases?draft=false&pre-release=false&limit=20") => {
+                ok(json!([{"tag_name": "v0.10.2", "assets": []}]))
+            }
+            (_, false) if forgejo == Some("/releases/tags/v0.10.2") => {
                 let asset = |n: &str| {
                     let name = n.replace("%2D", "-");
                     json!({"id": 1, "name": name, "size": 999, "browser_download_url": format!("{at}/{n}")})
@@ -1844,4 +1864,86 @@ fn the_guide_has_the_words_that_are_said() {
             assert!(flat.contains(words), "{words:?} isn't said any more");
         }
     }
+}
+
+#[test]
+fn the_newest_version_and_not_the_last_release() {
+    let chosen = |latest: &str, recent: &[&str], have: &'static str, series: Option<&str>| {
+        let mut forge = fake(CHIMP);
+        forge.release.tag_name = latest.into();
+        forge.recent = recent.iter().map(|t| t.to_string()).collect();
+        let f = Followed { series: series.map(str::to_string), ..followed(&forge, Level::Release) };
+        let newer = with(&forge, &arch([("chimp", have)]), |d| d.newer(&f)).unwrap().map(|(new, _)| new);
+        (newer, forge.asked.borrow().iter().filter(|a| **a == "release").count())
+    };
+    let some = |v: &str| Some(v.to_string());
+    let two = ["v1.9.5", "v2.1.0", "v2.0.0", "v1.9.4"];
+    assert_eq!(chosen("v1.9.5", &two, "2.0.0-1", None), (some("2.1.0"), 1));
+    assert_eq!(chosen("v1.9.5", &two, "1.9.4-1", None), (some("2.1.0"), 1));
+    assert_eq!(chosen("v1.9.5", &two, "2.1.0-1", None), (None, 0), "nothing is asked if you have it");
+    assert_eq!(chosen("v2.1.0", &two, "2.0.0-1", None), (some("2.1.0"), 0), "nor if the server is right");
+
+    // who stays with a series
+    assert_eq!(chosen("v2.1.0", &two, "1.9.4-1", Some("1.9")).0, some("1.9.5"));
+    assert_eq!(chosen("v1.9.5", &two, "1.9.4-1", Some("1.9")), (some("1.9.5"), 0));
+    assert_eq!(chosen("v2.1.0", &two, "1.9.5-1", Some("1.9")).0, None);
+    assert_eq!(chosen("v2.1.0", &two, "1.9.5-1", Some("1")).0, None);
+    let far =
+        ["v2.1.0", "v2.0.9", "v2.0.8", "v2.0.7", "v2.0.6", "v2.0.5", "v2.0.4", "v2.0.3", "v2.0.2", "v2.0.1", "v1.9.6"];
+    assert_eq!(chosen("v2.1.0", &far, "1.9.5-1", Some("1.9")).0, some("1.9.6"), "a longer list is asked for");
+
+    // what isn't finished, or has no release, or is something else
+    assert_eq!(
+        chosen("v1.0", &["v2.0-rc.1", "v3.0(early)", "v4.0(none)", "v1.0", "v1.1"], "0.9-1", None),
+        (some("1.1"), 3)
+    );
+    assert_eq!(chosen("v27.0-alpha.1", &["v27.0-alpha.1", "v24.3", "v26.2"], "26.1-1", None).0, some("26.2"));
+    assert_eq!(chosen("v27.0-alpha.1", &["v27.0-alpha.1", "v26.2"], "27.0-alpha.0-1", None).0, some("27.0-alpha.1"));
+    assert_eq!(
+        chosen("v0.3-beta", &["v0.3-beta", "v0.2-beta"], "0.2-1", None).0,
+        some("0.3-beta"),
+        "there is nothing else"
+    );
+    assert_eq!(chosen("app-v1.1", &["lib-v5.0", "app-v1.1", "2024.1", "nightly"], "1.0-1", None), (some("1.1"), 0));
+    assert_eq!(chosen("v1.1", &["2019.4", "v1.1"], "1.0-1", None), (some("1.1"), 0), "versions were dates before");
+}
+
+#[test]
+fn what_a_new_repository_is_offered() {
+    let mut forge = fake(CHIMP);
+    forge.recent = vec!["v0.10.2".into(), "v0.9.9".into()];
+    let latest = |forge: &mut Fake, tag: &str| forge.release.tag_name = tag.into();
+    let asked = |forge: &Fake, series: Option<&str>| {
+        let ask = Ask { series, ..Ask::default() };
+        with(forge, &Arch::default(), |d| d.offer("a/b", &ask)).map(|o| (o.tag, o.passed_over))
+    };
+    assert_eq!(asked(&forge, None).unwrap(), ("v0.10.2".into(), None));
+    assert!(why(asked(&forge, Some("0.8"))).contains("has no release 0.8 among the last ones"));
+    latest(&mut forge, "v0.9.9");
+    assert_eq!(asked(&forge, None).unwrap(), ("v0.10.2".into(), Some("v0.9.9".into())));
+}
+
+#[test]
+fn versions_in_words() {
+    use crate::package::{is_in_series, is_unfinished, series, tag_prefix};
+    for v in ["2.0-rc.1", "1.2rc1", "3.0b2", "3.0a1", "1.0.0-Beta", "27.0.0-alpha.0.5.0", "2.0~pre3", "0.1-dev"] {
+        assert!(is_unfinished(v), "{v}");
+    }
+    for v in ["2.0", "1.1.1b", "1.2-b1234", "1.0-1", "26.4.18-redhat2", "1.0.post1", "2.0-p1", "1.0-debian"] {
+        assert!(!is_unfinished(v), "{v}");
+    }
+    assert_eq!(["v1.2", "1.2", "app-v1.2", "x/V2"].map(tag_prefix), ["", "", "app-", "x/"]);
+    assert!(is_in_series("1.9.5", "1.9") && is_in_series("1.9", "1.9") && !is_in_series("1.91", "1.9"));
+    assert_eq!(["19.5.6", "2", "1.9-rc1", "3.4.5.6"].map(series), ["19.5", "2", "1.9", "3.4"]);
+}
+
+#[test]
+fn the_feed_of_releases() {
+    let feed = r#"<feed><link type="text/html" rel="alternate" href="https://github.com/a/b/releases"/>
+    <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/a/b/releases/tag/v2.1"/>
+    <content type="html">&lt;a href=&quot;https://github.com/a/b/releases/tag/v9&quot;&gt;
+    <link rel="alternate" type="text/html" href="https://github.com/a/b/releases/tag/%40a%2Fui%401.0"/>"#;
+    assert_eq!(crate::github::tags_in(feed), ["v2.1", "@a/ui@1.0"]);
+    assert_eq!(crate::github::encoded("@a/ui#1 %"), "@a/ui%231%20%25");
 }

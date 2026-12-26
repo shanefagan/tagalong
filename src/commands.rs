@@ -10,7 +10,7 @@ use crate::brings::{Brings, Finding};
 use crate::follow::{self, Ask, Checked, Desk, Fresh, Offer, repo_name};
 use crate::github::{Building, SignIn};
 use crate::keys::{self, Revoked, key_in, tidy_fingerprint};
-use crate::package::{hand_over, tag_version, upstream};
+use crate::package::{hand_over, is_unfinished, series, tag_version, upstream};
 use crate::proof::Level;
 use crate::store::{Followed, Store};
 use crate::words::{plain, spaced};
@@ -26,6 +26,7 @@ pub struct New {
     pub key: Option<String>,
     pub signer: Option<String>,
     pub packages: Vec<String>,
+    pub series: Option<String>,
     pub allow_unsigned: bool,
     pub no_install: bool,
 }
@@ -141,7 +142,7 @@ fn look_json(offer: &Offer, desk: &Desk) -> Result<String> {
     }
     let signer = offer.signer.as_ref().map(|s| json!({"fingerprint": s.fingerprint, "name": s.name}));
     let out = json!({
-        "repo": offer.repo.full_name, "tag": offer.tag, "signer": signer, "why_unsigned": offer.unsigned,
+        "repo": offer.repo.full_name, "tag": offer.tag, "passed_over": offer.passed_over, "signer": signer, "why_unsigned": offer.unsigned,
         "packages": packages,
     });
     Ok(serde_json::to_string_pretty(&out)?)
@@ -202,7 +203,7 @@ fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
             }
         }
         ensure!(start.elapsed() < most, "{} still has no newer release after {} minutes", f.repo, most.as_secs() / 60);
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(10));
         if desk.newer(f)?.is_some_and(|(new, _)| first.as_ref() != Some(&new)) {
             return Ok(());
         }
@@ -214,6 +215,16 @@ fn tell(title: &str, text: &str) {
         .args(["--app-name=tagalong", "--icon=system-software-update", "--hint=boolean:suppress-sound:true"])
         .args([title, text])
         .status();
+}
+
+fn say_passed_over(offer: &Offer) {
+    let Some(other) = &offer.passed_over else { return };
+    println!("  · {other} came out last, but {} is the newest version", offer.tag);
+    let version = tag_version(other);
+    if !is_unfinished(version) {
+        let (repo, series) = (&offer.repo.full_name, series(version));
+        println!("    To stay with the older one: tagalong add https://{repo} --series {series}");
+    }
 }
 
 /// Why nothing that this key signed is installed any more.
@@ -255,6 +266,7 @@ impl Session<'_> {
             return Ok(0);
         }
         println!("{} {}", offer.repo.full_name, offer.tag);
+        say_passed_over(&offer);
         for p in &offer.packages {
             println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
             let brings = Brings::of(&self.desk.system.contents(&p.path)?);
@@ -284,10 +296,23 @@ impl Session<'_> {
             other => other.as_deref().map(tidy_fingerprint).transpose()?,
         };
         let armored: Vec<String> = known.iter().map(|(_, key)| key.clone()).collect();
-        let ask_for =
-            Ask { signer: new.signer.as_deref(), key: key.as_deref(), packages: &new.packages, known: &armored };
+        let series = new.series.as_deref().map(|s| s.trim_start_matches(['v', 'V']));
+        ensure!(
+            series.is_none_or(|s| s.starts_with(|c: char| c.is_ascii_digit())),
+            "--series takes the start of a version, as in 1.9"
+        );
+        let ask_for = Ask {
+            signer: new.signer.as_deref(),
+            key: key.as_deref(),
+            packages: &new.packages,
+            known: &armored,
+            series,
+        };
         let offer = self.desk.offer(&name, &ask_for)?;
         println!("{} {}", offer.repo.full_name, offer.tag);
+        if new.series.is_none() {
+            say_passed_over(&offer);
+        }
         for p in &offer.packages {
             println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
             show(&self.desk, p);
@@ -312,6 +337,7 @@ impl Session<'_> {
             id: offer.repo.id,
             private: offer.repo.private,
             packages: offer.packages.iter().map(|p| p.meta.name.clone()).collect(),
+            series: series.map(str::to_string),
             key: offer.signer.as_ref().map(|s| s.fingerprint.clone()),
             signed_by: offer.signer.as_ref().map(|s| s.name.clone()),
             account: in_account.then_some(account),
@@ -531,7 +557,7 @@ impl Session<'_> {
             if json {
                 let packages: Vec<_> = packages.iter().map(|(p, v)| json!({"name": p, "installed": v})).collect();
                 rows.push(json!({
-                    "repo": f.repo, "private": f.private, "packages": packages, "key": f.key,
+                    "repo": f.repo, "private": f.private, "packages": packages, "series": f.series, "key": f.key,
                     "signed_by": f.signed_by, "proof": f.proof, "revoked": revoked.map(|r| r.day()),
                 }));
                 continue;
@@ -539,6 +565,9 @@ impl Session<'_> {
             println!("{}{}", f.repo, if f.private { " (private)" } else { "" });
             for (p, version) in packages {
                 println!("  {p} {}", version.as_deref().unwrap_or("(not installed)"));
+            }
+            if let Some(series) = &f.series {
+                println!("  stays with {series}");
             }
             match &f.key {
                 Some(key) => {

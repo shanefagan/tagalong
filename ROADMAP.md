@@ -19,6 +19,11 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
       signed commit and a token (GitHub gives artifacts only to somebody who is signed in), says that it's less proof
       than a release has, and remembers it, so that the next release replaces it even with the same version
 
+**Which version**
+
+- [x] The newest by its version, and not what the server calls the latest; `--series` to stay with an older one
+- [ ] Say when a series gets no more updates, so that nobody stays with it by accident
+
 **Who made it**
 
 - [x] GitLab, Codeberg and other Forgejo servers, for signed files
@@ -26,7 +31,8 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 - [x] Keys that change: renewed, ended, with new subkeys, replaced or revoked
 - [ ] A maintainer who changes to a new key: accept it in one step if the old key signed the new one
 - [x] `tagalong sign`: a signature on each package and on the list of checksums, made on the maintainer's computer
-- [ ] The first releases of tagalong and Blocker that have them
+- [x] The first release of tagalong that has them (0.3.0)
+- [ ] The first release of Blocker that has them
 - [ ] The same for bpfrag and chimp, whose workflows have no build record yet
 
 **Apps with less rights**
