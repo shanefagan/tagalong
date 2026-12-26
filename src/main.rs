@@ -284,7 +284,11 @@ fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
             next = Instant::now() + Duration::from_secs(60);
             // right after a push, it may not know the new tag yet
             let soon = Instant::now() + Duration::from_secs(15);
-            let now = match desk.forge.building(&f.repo, &newer).unwrap_or(Building::Unknown) {
+            let building = desk.forge.building(&f.repo, &newer).unwrap_or_else(|e| {
+                eprintln!("tagalong: what runs for {} can't be seen: {e:#}", f.repo);
+                Building::Unknown
+            });
+            let now = match building {
                 Building::Failed(tag, page) if failed.as_ref() == Some(&page) => {
                     bail!("there won't be a release of {} {tag}, because a workflow failed: {page}", f.repo)
                 }

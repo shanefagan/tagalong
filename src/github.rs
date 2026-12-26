@@ -1,7 +1,7 @@
 //! What GitHub says about a repository and its releases. None of it is believed without a signature,
 //! see `proof`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::Duration;
@@ -137,6 +137,7 @@ pub struct GitHub {
     private: RefCell<HashSet<String>>,
     /// Whether something that a workflow ran for is a tag, by repository and name.
     tags: RefCell<HashMap<(String, String), bool>>,
+    looks: Cell<u32>,
 }
 
 /// What GitHub knows about a token.
@@ -167,7 +168,18 @@ impl GitHub {
             .https_only(api.starts_with("https://"))
             .build()?;
         let (found, private, tags) = (RefCell::default(), RefCell::default(), RefCell::default());
-        Ok(Self { runtime, client, api: api.into(), site: site.into(), token, find, found, private, tags })
+        Ok(Self {
+            runtime,
+            client,
+            api: api.into(),
+            site: site.into(),
+            token,
+            find,
+            found,
+            private,
+            tags,
+            looks: Cell::new(0),
+        })
     }
 
     fn is_private(&self, repo: &str) -> bool {
@@ -486,8 +498,10 @@ impl Forge for GitHub {
             conclusion: Option<String>,
             html_url: String,
         }
-        let Answer::Found(Runs { workflow_runs: runs }) = self.api(repo, "/actions/runs?event=push&per_page=30")?
-        else {
+        // Without a token, GitHub gives the same answer for a minute. Another question gets a new one.
+        self.looks.set(self.looks.get() + 1);
+        let page = format!("/actions/runs?event=push&per_page={}", 30 + self.looks.get() % 60);
+        let Answer::Found(Runs { workflow_runs: runs }) = self.api(repo, &page)? else {
             return Ok(Building::Unknown);
         };
         // The newest comes first. What it calls the branch may be a tag, and it doesn't say which.

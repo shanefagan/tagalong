@@ -1179,12 +1179,17 @@ fn what_runs_for_a_newer_tag() {
     };
     let building = |runs: Vec<Value>| {
         let body = serde_json::json!({"total_count": 1, "workflow_runs": runs}).to_string();
-        let api = serve("api", &Arc::default(), move |path, _| match path.split_once("/git/ref/tags/") {
+        let net = serve("api", &Arc::default(), move |path, _| match path.split_once("/git/ref/tags/") {
             Some((_, name)) if name.starts_with('x') => (404, String::new(), "{}".into()),
             _ => (200, String::new(), body.clone()),
         });
-        let github = GitHub::at(&api.address, &api.address, None, Box::new(|_: &str| None)).unwrap();
-        github.building("me/x", &|tag: &str| tag > "v1").unwrap()
+        let github = GitHub::at(&net.address, &net.address, None, Box::new(|_: &str| None)).unwrap();
+        let look = || github.building("me/x", &|tag: &str| tag > "v1").unwrap();
+        let found = look();
+        assert_eq!(found, look());
+        let heard = net.heard();
+        assert_ne!(heard.first(), heard.last(), "the same question has the same answer for a minute");
+        found
     };
     let branch = || run("x/base64-0.23", "completed", "failure"); // it sounds newer than v1, but is no tag
     let old = || [branch(), run("main", "in_progress", ""), run("v1", "completed", "failure")];
