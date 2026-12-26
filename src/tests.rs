@@ -1719,7 +1719,7 @@ fn a_revocation_is_found_and_kept() {
         assert_eq!(update_one(s).unwrap().len(), 1);
     });
     forge.published = Some(life::STOLEN.into());
-    let found = |s: &mut Session| s.revoked_since().iter().map(|(_, r, new)| (r.day(), *new)).collect::<Vec<_>>();
+    let found = |s: &mut Session| s.revoked_since().values().map(|k| (k.revoked.day(), k.new)).collect::<Vec<_>>();
     let day = "2026-08-01".to_string();
     session(&forge, dir.path(), |s| {
         assert_eq!(found(s), [(day.clone(), true)]);

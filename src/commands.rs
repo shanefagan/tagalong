@@ -1,6 +1,6 @@
 //! What the commands do that have to do with repositories you follow, or might.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -28,6 +28,14 @@ pub struct New {
     pub packages: Vec<String>,
     pub allow_unsigned: bool,
     pub no_install: bool,
+}
+
+/// A key that you trusted.
+pub struct GivenUp<'a> {
+    pub revoked: Revoked,
+    /// You haven't been told yet.
+    pub new: bool,
+    pub repos: Vec<&'a str>,
 }
 
 const NOTHING: &str = "You follow nothing yet: tagalong add https://github.com/owner/name";
@@ -378,9 +386,13 @@ impl Session<'_> {
             }
         }
         let revoked = self.revoked_since();
-        for (f, r, _) in &revoked {
-            let more = "What you installed since then may not be theirs: ask them";
-            complain(&anyhow!("{}: {}. {more}", f.repo, given_up(&f.repo, r)));
+        for (id, key) in &revoked {
+            let (day, why, repos) = (key.revoked.day(), key.revoked.why, key.repos.join(", "));
+            complain(&anyhow!(
+                "the key {id} was revoked by its maintainer on {day}: {why}. You trust it for {repos}. Nothing signed \
+                 with it is installed any more, and what you installed lately may not be theirs: ask them. If they have \
+                 a new key, compare it with their website, and add the repositories again"
+            ));
             failed = true;
         }
         if notify && !found.is_empty() {
@@ -391,7 +403,7 @@ impl Session<'_> {
             // otherwise there would just be no updates any more
             tell("Private repositories can't be checked", &turned_away.join("\n"));
         }
-        let news: Vec<&str> = revoked.iter().filter(|(.., new)| *new).map(|(f, ..)| f.repo.as_str()).collect();
+        let news: Vec<&str> = revoked.values().filter(|k| k.new).flat_map(|k| k.repos.clone()).collect();
         if notify && !news.is_empty() {
             let text = format!("{}\nSomebody else may have it. Run tagalong check for more.", news.join(", "));
             tell("A maintainer revoked their key", &text);
@@ -410,24 +422,24 @@ impl Session<'_> {
         })
     }
 
-    /// Repositories whose key was given up because somebody else may have it, and whether that is news.
-    pub fn revoked_since(&self) -> Vec<(&Followed, Revoked, bool)> {
-        let mut seen: HashMap<&str, Option<(Revoked, bool)>> = HashMap::new();
-        let mut out = Vec::new();
+    /// The keys you trust that were revoked because somebody else may have them.
+    pub fn revoked_since(&self) -> BTreeMap<&str, GivenUp<'_>> {
+        let mut out: BTreeMap<&str, Option<GivenUp>> = BTreeMap::new();
         for f in &self.store.repos {
             let Some(id) = f.key.as_deref() else { continue };
-            let found = seen.entry(id).or_insert_with(|| {
+            let key = out.entry(id).or_insert_with(|| {
                 let kept = self.store.key(id).ok()?;
-                let before = keys::revoked(&kept, id).is_some();
+                let new = keys::revoked(&kept, id).is_none();
                 // Who can't be asked today is asked tomorrow
                 let now = self.renew(&f.repo, &f.account(), id).map_or(kept, |fresh| fresh.armored);
-                Some((keys::revoked(&now, id).filter(|r| r.all)?, !before))
+                let revoked = keys::revoked(&now, id).filter(|r| r.all)?;
+                Some(GivenUp { revoked, new, repos: Vec::new() })
             });
-            if let Some((revoked, new)) = found {
-                out.push((f, revoked.clone(), *new));
+            if let Some(key) = key {
+                key.repos.push(&f.repo);
             }
         }
-        out
+        out.into_iter().filter_map(|(id, key)| Some((id, key?))).collect()
     }
 
     pub fn update(&mut self, repos: &[String], dry_run: bool, wait: Option<u64>) -> Result<u8> {

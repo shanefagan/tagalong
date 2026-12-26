@@ -42,6 +42,8 @@ and as good a proof as the one before. So decide on a way, and keep it.
 - **It is annotated and signed** with OpenPGP: `git tag -s v1.2.3 -m "What is new"`. A tag without `-s` is only a name
   for a commit. Signatures made with SSH or X.509 don't count yet.
 - It points to a commit, not to another tag.
+- The repository may name its commits with SHA-1 or with SHA-256. For a new one, take SHA-256; so far,
+  GitHub can't convert one later.
 
 The signature isn't needed if you sign the files or their checksums yourself, but there is no reason to leave it out.
 
