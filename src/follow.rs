@@ -68,7 +68,7 @@ impl Case<'_> {
 }
 
 /// The release's list of checksums.
-struct Sums {
+pub struct Sums {
     name: String,
     /// The SHA-256 and the name of each file.
     files: Vec<(String, String)>,
@@ -78,8 +78,13 @@ struct Sums {
 }
 
 impl Sums {
+    pub fn read(name: &str, text: &str) -> Self {
+        let files = text.lines().filter_map(|l| checksum(l.trim())).collect();
+        Self { name: name.into(), files, by: None, why: String::new() }
+    }
+
     /// The checksum of a file. The list may have it in a folder (`deb/app_amd64.deb`), but only in one.
-    fn of(&self, file: &str) -> Option<&str> {
+    pub fn of(&self, file: &str) -> Option<&str> {
         let last = |name: &str| name.rsplit('/').next() == Some(file);
         let mut found = self.files.iter().filter(|(_, name)| last(name)).map(|(sha256, _)| sha256.as_str());
         let first = found.next()?;
@@ -88,7 +93,7 @@ impl Sums {
 }
 
 /// `SHA256SUMS`, `checksums.txt`, `app_1.2_checksums.txt`, `release.sha256`
-fn is_sums(name: &str) -> bool {
+pub fn is_sums(name: &str) -> bool {
     let name = name.to_lowercase();
     let name = name.trim_end_matches(".txt");
     ["sha256sums", "sha256sum", "checksums"].iter().any(|end| name.ends_with(end))
@@ -96,7 +101,7 @@ fn is_sums(name: &str) -> bool {
 }
 
 /// The file that this one is a signature of.
-fn signs(name: &str) -> Option<&str> {
+pub fn signs(name: &str) -> Option<&str> {
     [".asc", ".sig", ".gpg"].iter().find_map(|end| name.strip_suffix(end))
 }
 
@@ -266,14 +271,13 @@ impl Desk<'_> {
             }
         }
         let text = String::from_utf8_lossy(&text).into_owned();
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        let files: Vec<(String, String)> = lines.iter().filter_map(|l| checksum(l)).collect();
-        if by.is_some() && files.len() < lines.len() {
+        let read = Sums::read(&first.name, &text);
+        if by.is_some() && read.files.len() < text.lines().filter(|l| !l.trim().is_empty()).count() {
             // The key may have signed something quite different that only has a line like this in it, such as a commit.
             by = None;
             why = "the signed list has something other than checksums in it".into();
         }
-        Ok(Some(Sums { name: first.name.clone(), files, by, why }))
+        Ok(Some(Sums { by, why, ..read }))
     }
 
     /// The keys that count: the one you trust, or for a new repository those in the maintainer's account.

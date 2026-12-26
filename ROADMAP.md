@@ -25,7 +25,9 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 - [ ] Private projects there: `tagalong login https://gitlab.com/owner`
 - [ ] A key that has expired: say so, and what to do. Today its signatures count as before
 - [ ] A maintainer who changes to a new key: accept it in one step if the old key signed the new one
-- [ ] To decide: signatures on each package of tagalong and Blocker as well (see below)
+- [x] `tagalong sign`: a signature on each package and on the list of checksums, made on the maintainer's computer
+- [ ] The first releases of tagalong and Blocker that have them
+- [ ] The same for bpfrag and chimp, whose workflows have no build record yet
 
 **Apps with less rights**
 
@@ -39,20 +41,6 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 - [ ] Man page, and completions for fish, bash and zsh
 - [ ] `SECURITY.md`: what counts as a hole, and where to report it
 - [ ] The dependencies that Dependabot wants to update. Those that check signatures by hand, with a look at what changed
-
-## To decide: a signature on each package
-
-GitHub's statement and the signed tag already prove where a package comes from, but only to a tool that knows about
-them. A `.sig` next to each file can be checked with `gpg` alone, and `pacman -U` wants one for a file from an address.
-
-It is easy to make. The price is one more step for each release: the key must stay on the maintainer's computer, since
-whoever gets into the GitHub account could use one that a workflow has. So:
-
-1. The workflow stops at a draft.
-2. `just sign v1.2.3` downloads the draft, checks GitHub's statement about every file, signs the files and
-   `SHA256SUMS`, uploads the signatures and publishes.
-
-tagalong reads such signatures already.
 
 ## After 1.0
 

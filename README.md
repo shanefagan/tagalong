@@ -28,6 +28,7 @@ You are asked once for each maintainer: the next repository of theirs that is si
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
 | `tagalong login https://github.com/owner` | keep a token that reads their private repositories (`logout` forgets it) |
+| `tagalong sign ADDRESS v1.2.3` | for your own project: sign what a workflow built, and publish it, see [below](#for-maintainers) |
 | `tagalong skill` | print a skill for AI coding agents, see [below](#your-own-projects) |
 
 The address is the one in your browser, such as `https://github.com/owner/name` or `https://gitlab.com/group/project`.
@@ -53,7 +54,15 @@ systemctl --user enable --now tagalong.timer
 
 It also builds with Rust and [just](https://just.systems): `just install`. That one isn't updated by itself.
 
+From 0.3.0 on, there is a signature next to each package. `gpg --verify FILE.sig` checks it, once you have the key
+(`curl https://github.com/shanefagan.gpg | gpg --import`). If the `.sig` lies next to the package, pacman checks it as
+well, and wants the key in its own keyring for that.
+
 ## What is checked
+
+Your package manager checks what comes from a repository, but hardly what you give it as a file. apt doesn't look for a
+signature on one, dnf only if you change its settings, and pacman only if it lies next to the file. So tagalong checks
+first, in the same way on every distribution, and hands over only what passed.
 
 Every file is compared with its SHA-256, from GitHub and from the release's `SHA256SUMS`, where there is one. Then it
 needs one of these, best first. Outside of GitHub there is only the first. The key is the one you accepted when you
@@ -174,8 +183,16 @@ gpg --armor --detach-sign SHA256SUMS
 ```
 
 If GitHub builds them, sign your tags (`git tag -s v1.2.3`) and add `actions/attest-build-provenance` to the workflow
-that builds the packages. Don't give the workflow your key to sign with: whoever gets into the account would have it
-too.
+that builds the packages. That is enough for tagalong. To have a signature on each package too, which anybody can
+check without tagalong, let the workflow stop at a draft (`gh release create --draft`), and finish on your computer:
+
+```
+tagalong sign https://github.com/you/project v1.2.3
+```
+
+It waits for the workflow, checks that each file was built from the tag you signed, signs the files and the list of
+checksums, and publishes after asking you. It needs GitHub's program `gh`, signed in once with `gh auth login`. Don't
+give the workflow your key instead: whoever gets into the account would have it too.
 
 On GitHub, turn on *immutable releases* in the repository's settings either way. Nothing can be added to one
 afterwards, so upload everything to a draft and publish that.

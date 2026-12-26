@@ -23,6 +23,10 @@ try image:
 check-tag tag:
     test "{{ tag }}" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 
+# The last step of a release, after its tag was pushed: sign what the workflow built, and publish it
+sign tag *more:
+    cargo run --release --locked -- sign https://github.com/shanefagan/tagalong {{ tag }} {{ more }}
+
 # Look for new releases once a day, with a notification
 daily:
     install -Dm644 -t ~/.config/systemd/user packaging/tagalong.service packaging/tagalong.timer

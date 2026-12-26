@@ -161,6 +161,11 @@ impl GitHub {
         Self::at("https://api.github.com", "https://github.com", token, find)
     }
 
+    /// With this token for everything.
+    pub fn with_token(token: Option<String>) -> Result<Self> {
+        Self::at("https://api.github.com", "https://github.com", token, Box::new(|_: &str| None))
+    }
+
     pub fn at(api: &str, site: &str, token: Option<String>, find: Find) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let client = reqwest::Client::builder()

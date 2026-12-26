@@ -9,6 +9,7 @@ mod github;
 mod package;
 mod proof;
 mod secret;
+mod sign;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -104,6 +105,16 @@ enum Command {
         /// For programs
         #[arg(long)]
         json: bool,
+    },
+    /// For your own project: sign the files of a release that a workflow built and left as a draft, and publish it
+    Sign {
+        /// Its address: https://github.com/owner/name
+        repo: String,
+        /// Such as v1.2.3
+        tag: String,
+        /// Publish it without asking
+        #[arg(long)]
+        yes: bool,
     },
     /// Print a skill for AI coding agents: how to publish packages for tagalong, and how to test them
     Skill,
@@ -297,7 +308,11 @@ fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
                     format!("{} {tag}: a workflow failed. Looking whether there is a newer tag", f.repo)
                 }
                 Building::Running(tag, name) => format!("{} {tag}: {name} is running", f.repo),
-                Building::Done(tag) => format!("{} {tag}: it's built, and not published yet", f.repo),
+                Building::Done(tag) => format!(
+                    "{0} {tag}: it's built, and not published yet. If it waits for your signature: tagalong sign \
+                     https://{0} {tag}",
+                    f.repo
+                ),
                 Building::Unknown if first.is_some() => return Ok(()),
                 Building::Nothing if first.is_some() && quiet => return Ok(()),
                 Building::Nothing if first.is_some() => {
@@ -370,6 +385,36 @@ fn login(github: &GitHub, owner: &str) -> Result<u8> {
     Ok(0)
 }
 
+fn sign(repo: &str, tag: &str, yes: bool) -> Result<u8> {
+    let name = repo_name(repo)?;
+    // gh is signed in here, and its token isn't counted together with everybody else's questions
+    let forges = Forges::new(GitHub::with_token(sign::token())?);
+    let (cache, trust) = (cache_dir()?, OnceCell::new());
+    let prove = |repo: &github::Repo, signed: &proof::TagCheck, file: &str, sha256: &str| {
+        if trust.get().is_none() {
+            let _ = trust.set(Trust::fetch(&forges.github, &cache.join("trust"))?);
+        }
+        proof::check_file(&forges, repo, tag, signed, file, sha256, trust.get().expect("just set"))
+    };
+    let (gh, gpg) = ("gh".into(), "gpg".into());
+    let bench =
+        sign::Bench { forge: &forges, gh, gpg, keys: None, prove: Box::new(prove), pause: Duration::from_secs(15) };
+
+    let dir = cache.join("sign");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
+    let done = bench.sign(&name, tag, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let page = done?;
+    if !yes && !ask("Publish it? In an immutable release, nothing can be changed afterwards.", "add --yes")? {
+        println!("It is signed, and still a draft: {page}");
+        return Ok(1);
+    }
+    bench.publish(&name, tag)?;
+    println!("{name} {tag} is published.");
+    Ok(0)
+}
+
 fn logout(owner: &str) -> Result<u8> {
     let owner = owner_name(owner)?;
     ensure!(Secrets::at(config_dir()?, true).forget(&owner)?, "there is no token for {owner}");
@@ -391,6 +436,7 @@ fn run(command: Command) -> Result<u8> {
             print!("{}", include_str!("../skills/tagalong/SKILL.md"));
             return Ok(0);
         }
+        Command::Sign { repo, tag, yes } => return sign(repo, tag, *yes),
         Command::Login { owner } => return login(github, owner),
         Command::Logout { owner } => return logout(owner),
         _ => {}
@@ -410,7 +456,11 @@ fn run(command: Command) -> Result<u8> {
         trust: OnceCell::new(),
     };
     match command {
-        Command::InstallChecked { .. } | Command::Login { .. } | Command::Logout { .. } | Command::Skill => {
+        Command::InstallChecked { .. }
+        | Command::Sign { .. }
+        | Command::Login { .. }
+        | Command::Logout { .. }
+        | Command::Skill => {
             unreachable!("handled above")
         }
         Command::Look { repo, packages, json } => {

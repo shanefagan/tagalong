@@ -29,11 +29,14 @@ what it is for.
 1. Run the project's checks. Raise the version where the project keeps it, and commit (`git commit -S`).
 2. `git tag -s v1.2.3 -m "What is new"`, then `git push origin main v1.2.3`. The tag has to have the version of the
    packages in it.
-3. `tagalong update owner/name --wait --dry-run` waits until the release is there (30 minutes at most, `--wait=60` for
+3. If the project's workflow stops at a draft (`gh release create --draft`), the person finishes it:
+   `tagalong sign https://github.com/owner/name v1.2.3` waits for the workflow, checks the files, signs them and
+   publishes. It uses their key and can't be undone, so run it with `--yes` only if they asked you to publish.
+4. `tagalong update owner/name --wait --dry-run` waits until the release is there (30 minutes at most, `--wait=60` for
    more), downloads it and checks it, without root. It stops as soon as a workflow for the tag fails, with a link.
    Then read the log (`gh run view RUN --log-failed`), fix it, and use the next version for the next try. Don't move
    the tag.
-4. `tagalong update owner/name` installs it. This is where the password comes.
+5. `tagalong update owner/name` installs it. This is where the password comes.
 
 To see where things are: `tagalong list --json` (what is followed, what is installed), `tagalong check --json` (what
 has something newer), `tagalong look https://github.com/owner/name --json` (what the packages bring, and what of it runs as root). `check`
@@ -52,7 +55,9 @@ let the workflow compare it with the tag.
 
 - *GitHub builds the packages:* tags are signed (`git tag -s`), and the workflow that runs for them ends with
   `actions/attest-build-provenance` for all packages (`permissions:` `id-token: write`, `attestations: write`,
-  `contents: write`). A public repository doesn't need more.
+  `contents: write`). A public repository doesn't need more. Better: the workflow makes a draft, and the maintainer runs
+  `tagalong sign`, so that each package has a signature that `gpg` alone can check. Every file in the draft needs the
+  build record for that.
 - *Anything else* (built by hand, a private repository, GitLab, Codeberg): the maintainer signs the list of checksums
   on their computer, and both files go into the release:
   `sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS; gpg --armor --detach-sign SHA256SUMS`
@@ -79,6 +84,7 @@ The person runs the second one, since it asks about the key.
 | … isn't in the maintainer's account | the public key isn't uploaded there, or another key signed |
 | the releases before were signed, or built from a commit | this one has less proof than the last: the workflow lost a step |
 | … has no … package for … | wrong names, or none for this distribution or processor |
+| nothing shows that … was built from … | `tagalong sign` found a file without a build record: the workflow has to attest every file it uploads |
 | … is older than what you have | the tag's version is lower than the installed package's |
 
 ## Less rights for apps

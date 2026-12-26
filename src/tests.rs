@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::brings::{Brings, Contents};
 use crate::follow::{Ask, Checked, Desk, repo_name};
-use crate::github::{Asset, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
+use crate::github::{Asset, Building, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
 use crate::proof::{Level, TagCheck, Trust, check_tag, key_in, tidy_fingerprint, who_signed_file};
 use crate::secret::{Kept, Secrets};
@@ -42,6 +42,8 @@ struct Fake {
     /// What a download turns out to be, if not what GitHub says.
     sent: HashMap<String, String>,
     asked: RefCell<Vec<&'static str>>,
+    /// What a workflow does about the tag: the next answer is the last one here.
+    building: RefCell<Vec<Building>>,
 }
 
 fn fake(json: &str) -> Fake {
@@ -62,6 +64,7 @@ fn fake(json: &str) -> Fake {
         keys: KEYS.into(),
         sent: HashMap::new(),
         asked: RefCell::default(),
+        building: RefCell::default(),
     }
 }
 
@@ -73,6 +76,10 @@ impl Fake {
 }
 
 impl Forge for Fake {
+    fn building(&self, _: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
+        assert!(wanted("v1.0") && !wanted("v1.1"));
+        Ok(self.building.borrow_mut().pop().unwrap_or(Building::Unknown))
+    }
     fn repo(&self, _: &str) -> Result<Repo> {
         self.asked.borrow_mut().push("repo");
         Ok(self.repo.clone())
@@ -1182,7 +1189,6 @@ fn a_key_you_trust_already_needs_nothing_from_github() {
 
 #[test]
 fn what_runs_for_a_newer_tag() {
-    use crate::github::Building;
     let run = |tag: &str, status: &str, end: &str| {
         serde_json::json!({"name": format!("CI {tag}"), "head_branch": tag, "status": status, "conclusion": end,
                            "html_url": format!("https://x/{tag}/{end}")})
@@ -1322,4 +1328,182 @@ fn a_key_from_a_file() {
     assert_eq!(key_in(MAKERS_KEY).unwrap().fingerprint, MAKER);
     assert!(why(key_in("no key")).contains("there is no OpenPGP key in it"));
     assert!(why(key_in(KEYS)).contains("more than one key"));
+}
+
+// ---- signing a release ----
+
+/// A maintainer's computer: gpg with a key of its own, and a `gh` whose release is a folder.
+struct Workshop {
+    dir: tempfile::TempDir,
+    forge: Fake,
+}
+
+const GH: &str = r#"#!/bin/sh
+# gh release WHAT TAG --repo OWNER/NAME …
+[ "$1" = --version ] && exit
+here=$(dirname "$0"); what=$2; echo "$2 $3 $5" >> "$here/asked"; shift 5
+case $what in
+    view) cat "$here/view" ;;
+    download) cp "$here"/draft/* "$3" ;;
+    upload) shift; cp "$@" "$here/draft" ;;
+    edit) [ "$1" = --draft=false ] && echo '{"isDraft": false, "url": "https://x/v1.0"}' > "$here/view" ;;
+esac
+"#;
+
+impl Workshop {
+    /// None where there is no gpg.
+    fn new() -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new().prefix("ta").tempdir_in("/tmp").unwrap(); // gpg's socket needs a short path
+        let at = |name: &str| dir.path().join(name);
+        for name in ["keys", "draft", "work"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        std::fs::set_permissions(at("keys"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(at("gh"), GH).unwrap();
+        std::fs::set_permissions(at("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(at("view"), r#"{"isDraft": true, "url": "https://x/untagged"}"#).unwrap();
+        for (name, text) in [("x_1.0_amd64.deb", "deb"), ("x-1.0-1-any.pkg.tar.zst", "arch")] {
+            std::fs::write(at("draft").join(name), text).unwrap();
+        }
+
+        let mut shop = Self { dir, forge: plain_release(&[]) };
+        for person in ["Me <me@example.org>", "Also me <also@example.org>"] {
+            let make = ["--batch", "--passphrase", "", "--quick-generate-key", person, "ed25519", "sign", "never"];
+            shop.gpg(&make)?;
+        }
+        shop.forge.keys = String::from_utf8(shop.gpg(&["--armor", "--export"])?).unwrap();
+        shop.list("x_1.0_amd64.deb");
+        shop.tag("me@example.org");
+        Some(shop)
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn gpg(&self, args: &[&str]) -> Option<Vec<u8>> {
+        let mut c = std::process::Command::new("gpg");
+        let out = c.arg("--homedir").arg(self.path("keys")).arg("--quiet").args(args).output().ok()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Some(out.stdout)
+    }
+
+    /// SHA256SUMS as the workflow writes it, but for one file maybe.
+    fn list(&self, but: &str) {
+        let sum = |text: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text));
+        let deb = if but == "x_1.0_amd64.deb" { "deb" } else { "another" };
+        let text = format!("{}  x-1.0-1-any.pkg.tar.zst\n{}  x_1.0_amd64.deb\n", sum("arch"), sum(deb));
+        std::fs::write(self.path("draft/SHA256SUMS"), text).unwrap();
+    }
+
+    fn tag(&mut self, by: &str) {
+        let text =
+            format!("object {}\ntype commit\ntag v1.0\ntagger Me <me@example.org> 0 +0000\n\n1.0\n", "a".repeat(40));
+        std::fs::write(self.path("tag"), &text).unwrap();
+        let file = self.path("tag");
+        let sign = ["--local-user", by, "--armor", "--detach-sign", "--output", "-", file.to_str().unwrap()];
+        let signature = String::from_utf8(self.gpg(&sign).unwrap()).unwrap();
+        let object = format!("{text}{signature}");
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(format!("tag {}\0{object}", object.len())));
+        self.forge.tag = TagRef::Annotated(Tag { sha, text, signature });
+    }
+
+    fn sign(&self, prove: impl Fn(&str) -> Level) -> Result<String> {
+        let bench = self.bench(prove);
+        let done = bench.sign("github.com/me/x", "v1.0", &self.path("work"));
+        std::fs::remove_dir_all(self.path("work")).unwrap();
+        std::fs::create_dir(self.path("work")).unwrap();
+        done
+    }
+
+    fn bench<'a>(&'a self, prove: impl Fn(&str) -> Level + 'a) -> crate::sign::Bench<'a> {
+        crate::sign::Bench {
+            forge: &self.forge,
+            gh: self.path("gh"),
+            gpg: "gpg".into(),
+            keys: Some(self.path("keys")),
+            pause: std::time::Duration::ZERO,
+            prove: Box::new(move |_, signed, file, _| {
+                assert!(matches!(signed, TagCheck::Signed { commit, .. } if *commit == "a".repeat(40)));
+                Ok(prove(file))
+            }),
+        }
+    }
+
+    fn draft(&self) -> Vec<String> {
+        let files = std::fs::read_dir(self.path("draft")).unwrap();
+        let mut names: Vec<String> = files.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Workshop {
+    fn drop(&mut self) {
+        let keys = self.path("keys");
+        let _ = std::process::Command::new("gpgconf").arg("--homedir").arg(keys).args(["--kill", "all"]).status();
+    }
+}
+
+#[test]
+fn every_file_in_a_draft_gets_a_signature() {
+    let Some(mut shop) = Workshop::new() else { return };
+    assert_eq!(shop.sign(|_| Level::Build).unwrap(), "https://x/untagged");
+    let signed = ["SHA256SUMS", "SHA256SUMS.asc", "x-1.0-1-any.pkg.tar.zst", "x-1.0-1-any.pkg.tar.zst.sig"];
+    assert_eq!(shop.draft(), [&signed[..], &["x_1.0_amd64.deb", "x_1.0_amd64.deb.sig"]].concat());
+    let read = |name: &str| std::fs::read(shop.path("draft").join(name)).unwrap();
+    let first = who_signed_file(b"arch", &read(signed[3]), &shop.forge.keys).unwrap().unwrap();
+    assert_eq!(first.name, "Me <me@example.org>");
+    assert!(read("SHA256SUMS.asc").starts_with(b"-----BEGIN PGP SIGNATURE"));
+    let asked = std::fs::read_to_string(shop.path("asked")).unwrap();
+    assert_eq!(
+        asked,
+        shop.forge.repo.full_name.replace("github.com/", "").split(' ').fold(String::new(), |_, name| {
+            ["view", "download", "upload"].map(|what| format!("{what} v1.0 {name}\n")).concat()
+        })
+    );
+
+    // It waits until all files are there
+    let tag = || "v1.0".to_string();
+    let (nothing, running) = (Building::Nothing, Building::Running(tag(), "Release".into()));
+    *shop.forge.building.borrow_mut() = vec![Building::Done(tag()), running.clone(), running, nothing];
+    shop.sign(|_| Level::Build).unwrap();
+    assert!(shop.forge.building.borrow().is_empty());
+    shop.forge.building.borrow_mut().push(Building::Failed(tag(), "https://x/run/1".into()));
+    assert!(why(shop.sign(|_| Level::Build)).contains("because a workflow failed: https://x/run/1"));
+
+    // once more, after something went wrong halfway, and with the key that signed the tag now
+    shop.tag("also@example.org");
+    shop.sign(|_| Level::Build).unwrap();
+    let by = std::fs::read(shop.path("draft/x_1.0_amd64.deb.sig")).unwrap();
+    assert_eq!(who_signed_file(b"deb", &by, &shop.forge.keys).unwrap().unwrap().name, "Also me <also@example.org>");
+    assert_eq!(shop.draft().len(), 6);
+
+    shop.bench(|_| Level::Build).publish("github.com/me/x", "v1.0").unwrap();
+    assert!(why(shop.sign(|_| Level::Build)).contains("v1.0 is published already"));
+}
+
+#[test]
+fn nothing_is_signed_that_isnt_from_the_tag() {
+    let Some(mut shop) = Workshop::new() else { return };
+    let before = shop.draft();
+    let one_is_odd = |file: &str| if file.ends_with(".deb") { Level::Release } else { Level::Build };
+    assert!(why(shop.sign(one_is_odd)).contains("nothing shows that x_1.0_amd64.deb was built from v1.0"));
+
+    shop.list("");
+    assert!(why(shop.sign(|_| Level::Build)).contains("SHA256SUMS doesn't have x_1.0_amd64.deb as it is in the draft"));
+    shop.list("x_1.0_amd64.deb");
+
+    let known = std::mem::replace(&mut shop.forge.keys, MAKERS_KEY.into());
+    assert!(why(shop.sign(|_| Level::Build)).contains("isn't in the account of"));
+    shop.forge.keys = known;
+
+    shop.forge.tag = TagRef::Light;
+    assert!(why(shop.sign(|_| Level::Build)).contains("v1.0 isn't signed with a key that you have here"));
+    let without = crate::sign::Bench { gh: "/nowhere/gh".into(), ..shop.bench(|_| Level::Build) };
+    assert!(why(without.sign("github.com/me/x", "v1.0", &shop.path("work"))).contains("sign in once: gh auth login"));
+    let elsewhere = shop.bench(|_| Level::Build).sign("gitlab.com/me/x", "v1.0", &shop.path("work"));
+    assert!(why(elsewhere).contains("only releases on GitHub"));
+    assert_eq!(shop.draft(), before);
 }
