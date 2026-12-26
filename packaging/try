@@ -46,7 +46,8 @@ case " $ID ${ID_LIKE:-} " in
         has() { rpm -q --qf '%{VERSION}-%{RELEASE}' "$package"; }
         ;;
     *" suse "*)
-        zypper -qn install --allow-unsigned-rpm ./tagalong-*."$machine".rpm
+        # 106: it's installed, and a repository couldn't be reached
+        zypper -qn install --allow-unsigned-rpm ./tagalong-*."$machine".rpm || [[ $? == 106 ]]
         old() { echo "None of the packages we could try here are made for it"; }
         ;;
     *) echo "nobody has said how to install here" && exit 1 ;;

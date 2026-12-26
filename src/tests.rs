@@ -524,6 +524,14 @@ fn what_is_followed_survives() {
 }
 
 #[test]
+fn zypper_says_yes_in_several_ways() {
+    use crate::package::went_well;
+    assert!([0, 102, 103, 106].iter().all(|n| went_well(Some(*n), true)));
+    assert!([1, 4, 8, 104, 107].iter().all(|n| !went_well(Some(*n), true)));
+    assert!(went_well(Some(0), false) && !went_well(Some(106), false) && !went_well(None, true));
+}
+
+#[test]
 fn root_compares_what_it_copies() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));

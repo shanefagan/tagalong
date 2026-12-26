@@ -461,10 +461,18 @@ pub fn install_checked(files: &[String]) -> Result<bool> {
             copies.push(to);
         }
         let paths: Vec<&Path> = copies.iter().map(|p| p.as_path()).collect();
-        Ok(family.install(&paths).env_remove("TAGALONG").status()?.success())
+        let mut command = family.install(&paths);
+        let zypper = command.get_program() == "zypper";
+        Ok(went_well(command.env_remove("TAGALONG").status()?.code(), zypper))
     })();
     let _ = std::fs::remove_dir_all(place);
     done
+}
+
+/// zypper has more to say than yes and no: it installed the package, and you should restart something (102, 103), or
+/// a repository couldn't be reached meanwhile (106).
+pub fn went_well(code: Option<i32>, zypper: bool) -> bool {
+    matches!((code, zypper), (Some(0), _) | (Some(102 | 103 | 106), true))
 }
 
 pub fn copy_checked(from: &Path, to: &Path, sha256: &str) -> Result<()> {
