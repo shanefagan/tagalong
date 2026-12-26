@@ -198,8 +198,11 @@ impl GitHub {
             return Ok(self.token.clone());
         }
         let owner = owner(repo);
-        let why =
-            || SignIn(format!("{repo} is private, and there is no token for {owner}. Sign in: tagalong login {owner}"));
+        let why = || {
+            SignIn(format!(
+                "{repo} is private, and there is no token for {owner}. Sign in: tagalong login https://github.com/{owner}"
+            ))
+        };
         Ok(Some(self.owners(repo).ok_or_else(why)?))
     }
 
@@ -207,11 +210,11 @@ impl GitHub {
         let owner = owner(repo);
         if self.is_private(repo) {
             return anyhow::anyhow!(
-                "GitHub has no repository {repo}, or the token for {owner} isn't allowed to see it (tagalong login {owner} makes another)"
+                "GitHub has no repository {repo}, or the token for {owner} isn't allowed to see it (tagalong login https://github.com/{owner} makes another)"
             );
         }
         anyhow::anyhow!(
-            "there is no public repository {repo} on GitHub. If it is private, sign in first: tagalong login {owner}"
+            "there is no public repository {repo} on GitHub. If it is private, sign in first: tagalong login https://github.com/{owner}"
         )
     }
 
@@ -300,7 +303,10 @@ impl GitHub {
         let owner = owner(repo);
         let (which, new) = match self.token {
             Some(_) => ("the token in GITHUB_TOKEN".to_string(), "Set another one".to_string()),
-            None => (format!("your token for {owner}"), format!("Make a new one: tagalong login {owner}")),
+            None => (
+                format!("your token for {owner}"),
+                format!("Make a new one: tagalong login https://github.com/{owner}"),
+            ),
         };
         SignIn(match status {
             401 => format!("GitHub doesn't accept {which} any more. {new}"),

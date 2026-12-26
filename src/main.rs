@@ -49,7 +49,7 @@ struct Cli {
 enum Command {
     /// Say what a repository's packages would bring to this system, without following or installing it
     Look {
-        /// owner/name on GitHub, or an address: gitlab.com/owner/name
+        /// Its address: https://github.com/owner/name, https://gitlab.com/group/project …
         repo: String,
         /// Only this package, where a release has several (can be repeated)
         #[arg(long = "package", value_name = "NAME")]
@@ -60,7 +60,7 @@ enum Command {
     },
     /// Follow a repository, and install its package if it isn't there
     Add {
-        /// owner/name on GitHub, or an address: gitlab.com/owner/name
+        /// Its address: https://github.com/owner/name, https://gitlab.com/group/project …
         repo: String,
         /// The fingerprint of the maintainer's key, if you know it (from their README, say), or a file with the key
         #[arg(long)]
@@ -89,7 +89,7 @@ enum Command {
     },
     /// Check and install newer releases
     Update {
-        /// Only these repositories
+        /// Only these: their addresses, or the ends of them, such as owner/name
         repos: Vec<String>,
         /// Download and check everything, but install nothing
         #[arg(long)]
@@ -108,19 +108,38 @@ enum Command {
     /// Print a skill for AI coding agents: how to publish packages for tagalong, and how to test them
     Skill,
     /// Stop following a repository. Its packages stay installed
-    Remove { repo: String },
+    Remove {
+        /// Its address, or the end of it: owner/name
+        repo: String,
+    },
     /// Keep a token from GitHub that reads somebody's private repositories. It is used for nothing else
     Login {
-        /// Whose repositories: the first part of owner/name
+        /// Whose repositories: https://github.com/owner
         owner: String,
     },
     /// Forget that token
-    Logout { owner: String },
+    Logout {
+        /// The same address
+        owner: String,
+    },
     #[command(hide = true)]
     InstallChecked { files: Vec<String> },
 }
 
+/// `tagalong list | head` closes the pipe early. That is no error, and nothing to report as one.
+fn end_with_the_pipe() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let text = panic.payload().downcast_ref::<String>().map_or("", String::as_str);
+        if text.starts_with("failed printing to stdout") && text.contains("Broken pipe") {
+            std::process::exit(141); // as other programs, which are ended by SIGPIPE
+        }
+        usual(panic);
+    }));
+}
+
 fn main() -> ExitCode {
+    end_with_the_pipe();
     match run(Cli::parse().command) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
@@ -250,7 +269,11 @@ fn look_json(offer: &follow::Offer, desk: &Desk) -> Result<String> {
 fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
     let start = Instant::now();
     let have = f.packages.iter().find_map(|p| desk.system.installed(p).ok().flatten()).unwrap_or_default();
-    ensure!(!have.is_empty(), "nothing of {0} is installed, so there is nothing to update: tagalong add {0}", f.repo);
+    ensure!(
+        !have.is_empty(),
+        "nothing of {0} is installed, so there is nothing to update: tagalong add https://{0}",
+        f.repo
+    );
     let first = desk.newer(f)?.map(|(new, _)| new);
     let than = first.as_deref().unwrap_or(upstream(&have)).to_string();
     let newer = |tag: &str| desk.system.newer(package::tag_version(tag), &than).unwrap_or(false);
@@ -302,12 +325,13 @@ fn tell(title: &str, text: &str) {
         .status();
 }
 
-/// The owner in `owner`, `owner/name` or an address.
+/// The owner in `https://github.com/owner`, or in the address of a repository.
 fn owner_name(text: &str) -> Result<String> {
-    let whole = if text.contains('/') { text.to_string() } else { format!("{text}/x") };
-    let owner = forges::owner(&repo_name(&whole)?);
-    ensure!(!owner.contains('/'), "private repositories are only supported on GitHub for now");
-    Ok(owner)
+    ensure!(text.contains('.'), "say where that is, with an address: https://github.com/{text}");
+    let name = repo_name(text).or_else(|_| repo_name(&format!("{}/x", text.trim_end_matches('/'))))?;
+    let (host, path) = forges::split(&name);
+    ensure!(host == forges::GITHUB, "private repositories are only supported on GitHub for now");
+    Ok(path.split('/').next().unwrap_or_default().to_string())
 }
 
 fn login(github: &GitHub, owner: &str) -> Result<u8> {
@@ -338,7 +362,7 @@ fn login(github: &GitHub, owner: &str) -> Result<u8> {
             println!("There is no keyring here that takes it, so it is in a file only you can read: {}", path.display())
         }
     }
-    println!("Go on with: tagalong add {owner}/…");
+    println!("Go on with: tagalong add https://github.com/{owner}/…");
     Ok(0)
 }
 
@@ -368,7 +392,7 @@ fn run(command: Command) -> Result<u8> {
         _ => {}
     }
     for f in store.repos.iter().filter(|f| f.private) {
-        github.private(&f.repo);
+        github.private(forges::split(&f.repo).1);
     }
     let family = Family::detect()?;
     let cache = cache_dir()?;
@@ -516,7 +540,7 @@ fn run(command: Command) -> Result<u8> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else if store.repos.is_empty() {
-                println!("You follow nothing yet: tagalong add owner/name");
+                println!("You follow nothing yet: tagalong add https://github.com/owner/name");
             } else if found.is_empty() && !failed {
                 println!("Everything you follow is up to date.");
             }
@@ -529,15 +553,13 @@ fn run(command: Command) -> Result<u8> {
             })
         }
         Command::Update { repos, dry_run, wait } => {
-            let names = repos.iter().map(|r| repo_name(r)).collect::<Result<Vec<_>>>()?;
-            for n in &names {
-                ensure!(store.get(n).is_some(), "you don't follow {n}");
-            }
+            let named = repos.iter().map(|r| store.find(r)).collect::<Result<Vec<_>>>()?;
             if let Some(minutes) = wait {
-                for f in names.iter().filter_map(|n| store.get(n)) {
+                for f in &named {
                     wait_for(&desk, f, Duration::from_secs(60 * minutes))?;
                 }
             }
+            let names: Vec<String> = named.iter().map(|f| f.repo.clone()).collect();
             let (mut all, mut failed) = (Vec::new(), false);
             for f in
                 store.repos.iter().filter(|f| names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(&f.repo)))
@@ -593,7 +615,7 @@ fn run(command: Command) -> Result<u8> {
         }
         Command::List { json: false } => {
             if store.repos.is_empty() {
-                println!("You follow nothing yet: tagalong add owner/name");
+                println!("You follow nothing yet: tagalong add https://github.com/owner/name");
             }
             for f in &store.repos {
                 println!("{}{}", f.repo, if f.private { " (private)" } else { "" });
@@ -610,8 +632,8 @@ fn run(command: Command) -> Result<u8> {
             Ok(0)
         }
         Command::Remove { repo } => {
-            let name = repo_name(&repo)?;
-            ensure!(store.remove(&name)?, "you don't follow {name}");
+            let name = store.find(&repo)?.repo.clone();
+            store.remove(&name)?;
             println!("{name} isn't followed any more. Its packages are still installed.");
             Ok(0)
         }

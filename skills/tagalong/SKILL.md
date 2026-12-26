@@ -36,7 +36,7 @@ what it is for.
 4. `tagalong update owner/name` installs it. This is where the password comes.
 
 To see where things are: `tagalong list --json` (what is followed, what is installed), `tagalong check --json` (what
-has something newer), `tagalong look owner/name --json` (what the packages bring, and what of it runs as root). `check`
+has something newer), `tagalong look https://github.com/owner/name --json` (what the packages bring, and what of it runs as root). `check`
 ends with 10 if there is something newer. 1 is always an error or a no.
 
 ## Set up a project
@@ -67,7 +67,8 @@ A workflow that does all of it is tagalong's own:
 https://github.com/shanefagan/tagalong/blob/main/.github/workflows/release.yml. Copy its shape, and pin actions to
 commits as it does.
 
-Afterwards `tagalong look owner/name` says for each package how it is signed, and `tagalong add owner/name` follows it.
+Afterwards `tagalong look https://github.com/owner/name` says for each package how it is signed, and `tagalong add`
+with the same address follows it.
 The person runs the second one, since it asks about the key.
 
 ## When it refuses

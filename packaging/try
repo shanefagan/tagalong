@@ -54,16 +54,16 @@ esac
 tagalong --version
 
 say "Look at a repository"
-tagalong look $repo --package $package
+tagalong look https://github.com/$repo --package $package
 
 say "Follow it, with $package $before installed"
 old
 if ! declare -F has >/dev/null; then
-    tagalong add $repo --package $package --key $key --no-install
+    tagalong add https://github.com/$repo --package $package --key $key --no-install
     exit 0
 fi
 echo "$package $(has)"
-tagalong add $repo --package $package --key $key --no-install
+tagalong add https://github.com/$repo --package $package --key $key --no-install
 code=0
 tagalong check || code=$?
 [[ $code == 10 ]]

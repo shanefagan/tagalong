@@ -5,8 +5,8 @@ pacman, apt, dnf or zypper. For projects that publish packages in their releases
 for your own: push a tag, and install what comes out of it.
 
 ```
-$ tagalong add shanefagan/bpfrag
-shanefagan/bpfrag v0.19.5
+$ tagalong add https://github.com/shanefagan/bpfrag
+github.com/shanefagan/bpfrag v0.19.5
   bpfrag 0.19.5-1: released under a tag signed with this key
     ⚠ the service bpfrag runs as root, with these of its rights: run code in the kernel, read every file, …
     ⚠ a script runs as root when it's installed, updated or removed (13 lines)
@@ -21,14 +21,17 @@ You are asked once for each maintainer: the next repository of theirs that is si
 
 | | |
 |---|---|
-| `tagalong add owner/name` | follow a repository, and install its package if it isn't there. Not on GitHub: `gitlab.com/owner/name` |
+| `tagalong add ADDRESS` | follow a repository, and install its package if it isn't there |
 | `tagalong check` | say what has a newer release (exit status 10 if anything has) |
 | `tagalong update` | check and install newer releases (`--dry-run`: only check; `--wait`: until there is one) |
-| `tagalong look owner/name` | say what its packages would bring, without following or installing anything |
+| `tagalong look ADDRESS` | say what its packages would bring, without following or installing anything |
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
-| `tagalong login owner` | keep a token that reads their private repositories (`logout` forgets it) |
+| `tagalong login https://github.com/owner` | keep a token that reads their private repositories (`logout` forgets it) |
 | `tagalong skill` | print a skill for AI coding agents, see [below](#your-own-projects) |
+
+The address is the one in your browser, such as `https://github.com/owner/name` or `https://gitlab.com/group/project`.
+For what you follow already, its end is enough: `tagalong update owner/name`.
 
 `look`, `check` and `list` have `--json` for programs. It installs nothing itself: your package manager does, asks as
 usual, and knows the package afterwards.
@@ -39,7 +42,7 @@ Take the package for your system from the [newest release](https://github.com/sh
 install it with `pacman -U`, `apt install ./…` or `dnf install ./…`. Then let it follow itself:
 
 ```
-tagalong add shanefagan/tagalong --key 351BB1F42821DB17E8150A8F4E29164D00A85202
+tagalong add https://github.com/shanefagan/tagalong --key 351BB1F42821DB17E8150A8F4E29164D00A85202
 ```
 
 From then on `tagalong update` updates tagalong too. For a check once a day with a notification:
@@ -80,8 +83,8 @@ acts without being started: services and which of root's rights they have, insta
 and sudo rules, udev rules, kernel modules, other package sources, and what starts with your session.
 
 ```
-$ tagalong look shanefagan/blocker --package blocker-core
-shanefagan/blocker v0.42.0
+$ tagalong look https://github.com/shanefagan/blocker --package blocker-core
+github.com/shanefagan/blocker v0.42.0
   blocker-core 0.42.0-1: built from a commit signed with this key
     ⚠ the service blocker-netmon runs as root, with these of its rights: run code in the kernel, …
     ⚠ the service blockerd runs as root, with these of its rights: load kernel modules, read and change every file, …
@@ -127,8 +130,8 @@ password.
 
 ## GitLab, Codeberg and others
 
-Use the address: `tagalong add gitlab.com/group/project`, `tagalong add https://codeberg.org/owner/name`. Your own
-GitLab or Forgejo server works as well.
+They work the same, with their address: `tagalong add https://gitlab.com/group/project`. So does your own GitLab or
+Forgejo server.
 
 GitLab and Forgejo don't sign anything about the files in a release. So there the maintainer has to: a signature on
 the package, or on the list of checksums (`SHA256SUMS`, `release.sha256` …). The key comes from the maintainer's
@@ -138,7 +141,7 @@ Private projects aren't supported there yet.
 ## Private repositories
 
 ```
-$ tagalong login jo
+$ tagalong login https://github.com/jo
 To read jo's private repositories, GitHub wants a token. Make one here:
 
   https://github.com/settings/personal-access-tokens/new?name=tagalong-jo&…
@@ -153,8 +156,8 @@ for public repositories. A token of this kind is for one owner; do the same for 
 check tells you. If you are only a collaborator in somebody's repository, GitHub doesn't offer this kind; one of the
 old kind works too, but may do more than read.
 
-In a script or on a server, `tagalong login owner < file` does it without questions, or set `GITHUB_TOKEN`, which is
-then used for everything.
+In a script or on a server, `tagalong login https://github.com/owner < file` does it without questions, or set
+`GITHUB_TOKEN`, which is then used for everything.
 
 GitHub's build attestations are only for public repositories, unless you pay for its Enterprise plan, and those aren't
 supported yet. A private repository needs a signed `SHA256SUMS`, or signed tags and immutable releases.
@@ -184,7 +187,7 @@ once a user accepts it.
 Then put your key's fingerprint into your README, where it can be compared:
 
 ```
-tagalong add you/project --key 0123456789ABCDEF0123456789ABCDEF01234567
+tagalong add https://github.com/you/project --key 0123456789ABCDEF0123456789ABCDEF01234567
 ```
 
 ## Limits for now

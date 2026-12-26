@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::brings::{Brings, Finding};
+use crate::forges::GITHUB;
 use crate::github::{Asset, Forge, Release, Repo, TagRef};
 use crate::package::{Family, Meta, System, tag_version, upstream};
 use crate::proof::{self, Level, Signer, TagCheck, Trust};
@@ -149,7 +150,7 @@ fn no_release(repo: &Repo) -> String {
     format!("{} has no release{hint}", repo.full_name)
 }
 
-/// `owner/name` on GitHub, `gitlab.com/group/name` elsewhere, from an address in any shape.
+/// `github.com/owner/name`, from an address in any shape.
 pub fn repo_name(text: &str) -> Result<String> {
     let text = text.trim();
     let name = match (text.split_once("://"), text.split_once('@')) {
@@ -165,11 +166,14 @@ pub fn repo_name(text: &str) -> Result<String> {
     let name = name.split(['?', '#']).next().unwrap_or_default();
     let name = name.split("/-/").next().unwrap_or_default(); // pages of a project on GitLab
     let mut parts: Vec<&str> = name.trim_end_matches('/').split('/').collect();
-    let host = if parts[0].contains('.') { parts.remove(0).trim_start_matches("www.") } else { "github.com" };
+    if !parts[0].contains('.') && parts.len() == 2 {
+        bail!("say where {name} is, with its address. On GitHub that is https://github.com/{name}");
+    }
+    let host = parts.remove(0).trim_start_matches("www.");
     // the rest of an address on GitHub, or on Forgejo; a project on GitLab may be in a group of a group
     let pages = ["releases", "tags", "src", "issues", "pulls", "actions", "wiki"];
     let end = match host {
-        "github.com" | "codeberg.org" => 2,
+        GITHUB | "codeberg.org" => 2,
         _ => parts.iter().skip(2).position(|p| pages.contains(p)).map_or(parts.len(), |at| at + 2),
     };
     parts.truncate(end);
@@ -182,10 +186,9 @@ pub fn repo_name(text: &str) -> Result<String> {
     let server = |h: &str| h.split(':').all(fine) && h.matches(':').count() < 2;
     ensure!(
         parts.len() >= 2 && parts.iter().all(|p| fine(p)) && server(host),
-        "{text:?} is no repository; it looks like owner/name, or gitlab.com/owner/name"
+        "{text:?} is no address of a repository; one looks like https://github.com/owner/name"
     );
-    let path = parts.join("/");
-    Ok(if host == "github.com" { path } else { format!("{host}/{path}") })
+    Ok(format!("{host}/{}", parts.join("/")))
 }
 
 impl Desk<'_> {

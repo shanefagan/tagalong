@@ -51,8 +51,11 @@ fn fake(json: &str) -> Fake {
     release.assets.retain(|a| a.name == file);
     let s = |k: &str| d["tag"][k].as_str().unwrap().to_string();
     let tag = TagRef::Annotated(Tag { sha: s("sha"), text: s("text"), signature: s("signature") });
+    let mut repo: Repo = serde_json::from_value(d["repo"].clone()).unwrap();
+    repo.full_name = format!("github.com/{}", repo.full_name);
+    repo.owner.login = crate::forges::owner(&repo.full_name);
     Fake {
-        repo: serde_json::from_value(d["repo"].clone()).unwrap(),
+        repo,
         release,
         tag,
         attestations: d["attestations"].as_array().unwrap().clone(),
@@ -367,7 +370,7 @@ fn a_release_with_several_packages() {
     assert_eq!(picked(&forge, &none, &["blocker"]).unwrap(), ["blocker", "blocker-core"]); // and what it needs
     assert_eq!(picked(&forge, &arch([("blocker-core", "0.9-1")]), &[]).unwrap(), ["blocker-core"]);
     assert!(why(picked(&forge, &none, &["kate"])).contains("has no package kate. It has: chimp, blocker"));
-    forge.repo.full_name = "shanefagan/things".into();
+    forge.repo.full_name = "github.com/shanefagan/things".into();
     assert!(why(picked(&forge, &none, &[])).contains("Choose with --package"));
 }
 
@@ -430,11 +433,11 @@ fn small_words() {
         ("0.40.1", "1.2", "nightly")
     );
     assert_eq!((upstream("1:0.40.1-1"), upstream("0.19.2.r265.gc85e9c8-1")), ("0.40.1", "0.19.2.r265.gc85e9c8"));
-    assert_eq!(repo_name("https://github.com/shanefagan/chimp/releases").unwrap(), "shanefagan/chimp");
+    assert_eq!(repo_name("https://github.com/shanefagan/chimp/releases").unwrap(), "github.com/shanefagan/chimp");
     for (address, name) in [
-        ("https://user@github.com/shanefagan/blocker.git", "shanefagan/blocker"),
-        ("git@github.com:shanefagan/blocker.git", "shanefagan/blocker"),
-        ("github.com/shanefagan/blocker/actions/runs/1?x=1#y", "shanefagan/blocker"),
+        ("https://user@github.com/shanefagan/blocker.git", "github.com/shanefagan/blocker"),
+        ("git@github.com:shanefagan/blocker.git", "github.com/shanefagan/blocker"),
+        ("github.com/shanefagan/blocker/actions/runs/1?x=1#y", "github.com/shanefagan/blocker"),
         ("https://gitlab.com/gitlab-org/ci-cd/runner/-/releases/v1", "gitlab.com/gitlab-org/ci-cd/runner"),
         ("git@gitlab.com:gitlab-org/ci-cd/runner.git", "gitlab.com/gitlab-org/ci-cd/runner"),
         ("ssh://git@git.example.org:2222/me/x.git", "git.example.org/me/x"),
@@ -444,7 +447,18 @@ fn small_words() {
     ] {
         assert_eq!(repo_name(address).unwrap(), name);
     }
-    for bad in ["chimp", "a/..", "a/b c", "-/", "gitlab.com/x", "gitlab.com/x/../y", "a.b:1:2/x/y", "gitlab.com//x"] {
+    assert!(why(repo_name("shanefagan/chimp")).ends_with("On GitHub that is https://github.com/shanefagan/chimp"));
+    for bad in [
+        "chimp",
+        "a/..",
+        "x.org/a/..",
+        "x.org/a/b c",
+        "-/",
+        "gitlab.com/x",
+        "gitlab.com/x/../y",
+        "a.b:1:2/x/y",
+        "gitlab.com//x",
+    ] {
         assert!(repo_name(bad).is_err(), "{bad}");
     }
     assert_eq!(tidy_fingerprint("351B B1F4 2821 DB17 E815  0A8F 4E29 164D 00A8 5202").unwrap(), KEY);
@@ -496,8 +510,17 @@ fn what_is_followed_survives() {
     store.put(f, Some("the key")).unwrap();
     let mut store = Store::at(dir.path().join("tagalong")).unwrap();
     assert_eq!((store.repos.len(), store.key(KEY).unwrap().as_str()), (1, "the key"));
-    assert_eq!(store.get("SHANEFAGAN/chimp").unwrap().proof, Level::Release);
-    assert!(store.remove("shanefagan/chimp").unwrap() && !store.remove("shanefagan/chimp").unwrap());
+    let name = "github.com/shanefagan/chimp"; // 0.1 left the server out
+    assert_eq!(store.get("GITHUB.com/SHANEFAGAN/chimp").unwrap().proof, Level::Release);
+    let elsewhere = Followed { repo: "gitlab.com/x/chimp".into(), ..store.repos[0].clone() };
+    for text in ["https://github.com/shanefagan/chimp.git", "shanefagan/Chimp", "chimp"] {
+        assert_eq!(store.find(text).unwrap().repo, name);
+    }
+    store.put(elsewhere, None).unwrap();
+    assert!(why(store.find("chimp")).contains("chimp could be github.com/shanefagan/chimp or gitlab.com/x/chimp"));
+    assert_eq!(store.find("x/chimp").unwrap().repo, "gitlab.com/x/chimp");
+    assert!(why(store.find("himp")).contains("you don't follow himp"));
+    assert!(store.remove(name).unwrap() && !store.remove(name).unwrap());
 }
 
 #[test]
@@ -820,8 +843,11 @@ fn a_token_is_used_for_its_owners_private_repositories_only() {
         ["api /repos/me/secret -", "api /repos/me/secret mine", "api /repos/me/secret/releases/latest mine"]
     );
 
-    assert!(why(github.repo("other/secret")).contains("If it is private, sign in first: tagalong login other"));
-    assert!(why(github.latest_tag("other/secret")).contains("tagalong login other"));
+    assert!(
+        why(github.repo("other/secret"))
+            .contains("If it is private, sign in first: tagalong login https://github.com/other")
+    );
+    assert!(why(github.latest_tag("other/secret")).contains("tagalong login https://github.com/other"));
     assert_eq!(net.heard(), ["api /repos/other/secret -", "site /other/secret/releases/latest -"]);
     github.private("other/secret");
     let e = github.latest_tag("other/secret").unwrap_err();
@@ -880,7 +906,11 @@ fn a_token_that_ended_or_may_not_read_enough_says_what_to_do() {
     assert!(github.repo("me/secret").is_ok());
     let less = github.attestations("me/secret", "00").unwrap_err();
     assert!(less.downcast_ref::<SignIn>().is_some());
-    assert!(less.to_string().contains("It needs to read Contents and Attestations. Make a new one: tagalong login me"));
+    assert!(
+        less.to_string().contains(
+            "It needs to read Contents and Attestations. Make a new one: tagalong login https://github.com/me"
+        )
+    );
 
     let (_net, github) = internet(Some("old"));
     assert!(why(github.repo("me/open")).contains("GitHub doesn't accept the token in GITHUB_TOKEN any more"));
@@ -1104,15 +1134,24 @@ fn a_key_you_trust_already_needs_nothing_from_github() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::at(dir.path().into()).unwrap();
     let forge = fake(CHIMP);
-    store.put(Followed { repo: "Jo/one".into(), ..followed(&forge, Level::Release) }, Some(KEYS)).unwrap();
-    store.put(Followed { repo: "jo/two".into(), key: None, ..followed(&forge, Level::Release) }, None).unwrap();
+    store.put(Followed { repo: "github.com/Jo/one".into(), ..followed(&forge, Level::Release) }, Some(KEYS)).unwrap();
     store
-        .put(Followed { repo: "else/three".into(), key: Some(MAKER.into()), ..followed(&forge, Level::Release) }, None)
+        .put(Followed { repo: "github.com/jo/two".into(), key: None, ..followed(&forge, Level::Release) }, None)
         .unwrap();
-    assert_eq!(store.trusted("jo"), [("Jo/one", KEY)]);
-    assert!(store.trusted("j").is_empty());
-    assert_eq!(crate::known_keys(&store, "JO/new"), [KEYS.to_string()]);
-    assert!(crate::known_keys(&store, "else/new").is_empty(), "its key isn't there");
+    store
+        .put(
+            Followed {
+                repo: "github.com/else/three".into(),
+                key: Some(MAKER.into()),
+                ..followed(&forge, Level::Release)
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.trusted("github.com/jo"), [("github.com/Jo/one", KEY)]);
+    assert!(store.trusted("github.com/j").is_empty());
+    assert_eq!(crate::known_keys(&store, "github.com/JO/new"), [KEYS.to_string()]);
+    assert!(crate::known_keys(&store, "github.com/else/new").is_empty(), "its key isn't there");
 
     // The key is known: the account isn't asked, which may not even have it any more.
     let known = [MAKERS_KEY.to_string(), KEYS.to_string()];
@@ -1233,17 +1272,19 @@ fn a_server_that_has_no_such_project_or_is_something_else() {
     let page = serve("page", &Arc::default(), |_, _| (200, String::new(), "<html>".into()));
     let host = page.address.trim_start_matches("http://").to_string();
     assert!(why(forges.repo(&format!("{host}/a/b"))).contains("is neither GitHub nor a GitLab or Forgejo server"));
-    assert!(forges.repo("me/open").is_ok(), "and names without a server are GitHub's");
+    let mine = forges.repo("github.com/me/open").unwrap();
+    assert_eq!((mine.full_name.as_str(), mine.owner.login.as_str()), ("github.com/me/open", "github.com/me"));
 }
 
 #[test]
 fn whose_repository_it_is() {
     let owner = crate::forges::owner;
-    assert_eq!((owner("jo/x").as_str(), owner("gitlab.com/jo/sub/x").as_str()), ("jo", "gitlab.com/jo"));
+    assert_eq!(owner("github.com/jo/x"), "github.com/jo");
+    assert_eq!(owner("gitlab.com/jo/sub/x"), "gitlab.com/jo");
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::at(dir.path().join("tagalong")).unwrap();
     store.put(Followed { repo: "gitlab.com/jo/x".into(), ..by_maker(&fake(CHIMP)) }, None).unwrap();
-    assert!(store.trusted("jo").is_empty(), "jo on GitHub may be somebody else");
+    assert!(store.trusted("github.com/jo").is_empty(), "jo on GitHub may be somebody else");
     assert_eq!(store.trusted("gitlab.com/jo"), [("gitlab.com/jo/x", MAKER)]);
 }
 

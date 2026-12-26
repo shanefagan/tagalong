@@ -2,9 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::follow::repo_name;
+use crate::forges::{GITHUB, owner as owner_of, split};
 use crate::proof::Level;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +76,11 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("{} can't be read", path.display())),
         };
+        // 0.1 only knew GitHub, and left that out
+        let mut repos: Vec<Followed> = repos;
+        for r in repos.iter_mut().filter(|r| !split(&r.repo).0.contains('.')) {
+            r.repo = format!("{GITHUB}/{}", r.repo);
+        }
         Ok(Self { dir, repos })
     }
 
@@ -85,6 +92,20 @@ impl Store {
 
     pub fn get(&self, repo: &str) -> Option<&Followed> {
         self.repos.iter().find(|r| r.repo.eq_ignore_ascii_case(repo))
+    }
+
+    /// One that you follow, by its address or the end of it, as long as that fits only one.
+    pub fn find(&self, text: &str) -> Result<&Followed> {
+        if let Some(it) = repo_name(text).ok().and_then(|name| self.get(&name)) {
+            return Ok(it);
+        }
+        let end = format!("/{}", text.to_lowercase());
+        let fits: Vec<&Followed> = self.repos.iter().filter(|r| r.repo.to_lowercase().ends_with(&end)).collect();
+        match fits[..] {
+            [it] => Ok(it),
+            [] => bail!("you don't follow {text}"),
+            _ => bail!("{text} could be {}", fits.iter().map(|r| r.repo.as_str()).collect::<Vec<_>>().join(" or ")),
+        }
     }
 
     pub fn put(&mut self, new: Followed, key: Option<&str>) -> Result<()> {
@@ -107,7 +128,7 @@ impl Store {
 
     /// The repositories of this owner for which you trust a key, and its fingerprint.
     pub fn trusted(&self, owner: &str) -> Vec<(&str, &str)> {
-        let theirs = |f: &&Followed| crate::forges::owner(&f.repo).eq_ignore_ascii_case(owner);
+        let theirs = |f: &&Followed| owner_of(&f.repo).eq_ignore_ascii_case(owner);
         self.repos.iter().filter(theirs).filter_map(|f| Some((f.repo.as_str(), f.key.as_deref()?))).collect()
     }
 

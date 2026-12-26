@@ -15,14 +15,14 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 **Your own projects**
 
 - [x] `update --wait`, a skill for coding agents, `--json`
-- [ ] `tagalong try owner/name`: install what a workflow built from the newest commit, without a release. It needs a
+- [ ] `tagalong try ADDRESS`: install what a workflow built from the newest commit, without a release. It needs a
       signed commit and a token (GitHub gives artifacts only to somebody who is signed in), says that it's less proof
       than a release has, and remembers it, so that the next release replaces it even with the same version
 
 **Who made it**
 
 - [x] GitLab, Codeberg and other Forgejo servers, for signed files
-- [ ] Private projects there: `tagalong login gitlab.com/owner`
+- [ ] Private projects there: `tagalong login https://gitlab.com/owner`
 - [ ] A key that has expired: say so, and what to do. Today its signatures count as before
 - [ ] A maintainer who changes to a new key: accept it in one step if the old key signed the new one
 - [ ] To decide: signatures on each package of tagalong and Blocker as well (see below)

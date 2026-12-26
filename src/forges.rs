@@ -1,8 +1,8 @@
-//! Projects that aren't on GitHub: GitLab and Forgejo (which Codeberg runs), on other people's servers too.
+//! Where repositories are: GitHub, GitLab and Forgejo (which Codeberg runs), on other people's servers too. Their
+//! names start with the server: `github.com/owner/name`, `gitlab.com/group/project`.
 //!
-//! Neither says anything signed about a file, so there is one proof there: the maintainer's signature on the
-//! file or on the release's list of checksums. In names of repositories, the server comes first:
-//! `gitlab.com/group/project`. An owner on GitHub can't have a dot in the name, so the two never mix.
+//! Only GitHub says something signed about a file. With the others there is one proof: the maintainer's signature on
+//! the file or on the release's list of checksums.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use crate::github::{Asset, Building, Forge, GitHub, Owner, Release, Repo, TagRef
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    GitHub,
     GitLab,
     Forgejo,
 }
@@ -24,24 +25,24 @@ pub enum Kind {
 impl Kind {
     fn words(self) -> &'static str {
         match self {
+            Kind::GitHub => "GitHub",
             Kind::GitLab => "GitLab",
             Kind::Forgejo => "Forgejo",
         }
     }
 }
 
-/// The server and the rest, for what isn't on GitHub.
-pub fn split(repo: &str) -> Option<(&str, &str)> {
-    repo.split_once('/').filter(|(host, _)| host.contains('.'))
+pub const GITHUB: &str = "github.com";
+
+/// The server, and what it calls the repository.
+pub fn split(repo: &str) -> (&str, &str) {
+    repo.split_once('/').unwrap_or((GITHUB, repo))
 }
 
-/// Whose repository it is: `jo` on GitHub, `gitlab.com/jo` elsewhere.
+/// Whose repository it is: `github.com/jo`. Somebody else may have that name on another server.
 pub fn owner(repo: &str) -> String {
-    let first = |path: &str| path.split('/').next().unwrap_or_default().to_string();
-    match split(repo) {
-        Some((host, path)) => format!("{host}/{}", first(path)),
-        None => first(repo),
-    }
+    let (host, path) = split(repo);
+    format!("{host}/{}", path.split('/').next().unwrap_or_default())
 }
 
 /// GitHub, and every other server by its name.
@@ -93,7 +94,7 @@ impl Forges {
     }
 
     pub fn at(github: GitHub, scheme: &'static str) -> Self {
-        let known = [("gitlab.com", Kind::GitLab), ("codeberg.org", Kind::Forgejo)];
+        let known = [(GITHUB, Kind::GitHub), ("gitlab.com", Kind::GitLab), ("codeberg.org", Kind::Forgejo)];
         let kinds = known.into_iter().map(|(host, kind)| (host.to_string(), kind)).collect();
         Self { github, scheme, kinds: RefCell::new(kinds) }
     }
@@ -144,17 +145,18 @@ impl Forges {
 
 impl Forge for Forges {
     fn name(&self, repo: &str) -> String {
-        match split(repo) {
-            Some((host, _)) => host.to_string(),
-            None => "GitHub".into(),
+        match split(repo).0 {
+            GITHUB => "GitHub".into(),
+            host => host.into(),
         }
     }
 
     fn repo(&self, repo: &str) -> Result<Repo> {
-        let Some((host, path)) = split(repo) else { return self.github.repo(repo) };
+        let (host, path) = split(repo);
         let gone =
             || anyhow::anyhow!("there is no public project {path} on {host}. Private ones aren't supported there yet");
         let mut found = match self.kind(host)? {
+            Kind::GitHub => self.github.repo(path)?,
             Kind::Forgejo => self.json::<Repo>(host, &format!("/api/v1/repos/{path}"))?.ok_or_else(gone)?,
             Kind::GitLab => {
                 let p: Project = self.json(host, &Self::lab_path(path))?.ok_or_else(gone)?;
@@ -169,14 +171,15 @@ impl Forge for Forges {
 
     fn latest_tag(&self, repo: &str) -> Result<Option<String>> {
         match split(repo) {
-            Some(_) => Ok(self.latest(repo)?.map(|r| r.tag_name)),
-            None => self.github.latest_tag(repo),
+            (GITHUB, path) => self.github.latest_tag(path),
+            _ => Ok(self.latest(repo)?.map(|r| r.tag_name)),
         }
     }
 
     fn latest(&self, repo: &str) -> Result<Option<Release>> {
-        let Some((host, path)) = split(repo) else { return self.github.latest(repo) };
+        let (host, path) = split(repo);
         match self.kind(host)? {
+            Kind::GitHub => self.github.latest(path),
             Kind::Forgejo => self.json(host, &format!("/api/v1/repos/{path}/releases/latest")),
             Kind::GitLab => {
                 let found: Option<LabRelease> =
@@ -197,21 +200,24 @@ impl Forge for Forges {
 
     fn tag(&self, repo: &str, name: &str) -> Result<TagRef> {
         match split(repo) {
-            Some((host, _)) => Ok(TagRef::Useless(self.kind(host)?.words())),
-            None => self.github.tag(repo, name),
+            (GITHUB, path) => self.github.tag(path, name),
+            (host, _) => Ok(TagRef::Useless(self.kind(host)?.words())),
         }
     }
 
     fn attestations(&self, repo: &str, sha256: &str) -> Result<Vec<Value>> {
         match split(repo) {
-            Some(_) => Ok(Vec::new()),
-            None => self.github.attestations(repo, sha256),
+            (GITHUB, path) => self.github.attestations(path, sha256),
+            _ => Ok(Vec::new()),
         }
     }
 
     fn keys(&self, repo: &str, login: &str) -> Result<String> {
-        let Some((host, _)) = split(repo) else { return self.github.keys(repo, login) };
+        let (host, path) = split(repo);
         let login = login.strip_prefix(host).map_or(login, |rest| rest.trim_start_matches('/'));
+        if host == GITHUB {
+            return self.github.keys(path, login);
+        }
         let answer = self.ask(host, &format!("/{login}.gpg"))?;
         match answer.status().as_u16() {
             200 => Ok(self.github.block_on(answer.text())?),
@@ -221,15 +227,15 @@ impl Forge for Forges {
 
     fn download(&self, repo: &str, asset: &Asset, to: &mut dyn Write) -> Result<String> {
         match split(repo) {
-            Some(_) => self.github.receive(self.github.client.get(&asset.browser_download_url), asset, to),
-            None => self.github.download(repo, asset, to),
+            (GITHUB, path) => self.github.download(path, asset, to),
+            _ => self.github.receive(self.github.client.get(&asset.browser_download_url), asset, to),
         }
     }
 
     fn building(&self, repo: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
         match split(repo) {
-            Some(_) => Ok(Building::Unknown),
-            None => self.github.building(repo, wanted),
+            (GITHUB, path) => self.github.building(path, wanted),
+            _ => Ok(Building::Unknown),
         }
     }
 }

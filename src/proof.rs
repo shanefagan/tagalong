@@ -25,6 +25,7 @@ use sigstore_trust_root::{SigstoreInstance, TrustedRoot, TufConfig};
 use sigstore_verify::types::{Bundle, Sha256Hash};
 use sigstore_verify::{VerificationPolicy, verify};
 
+use crate::forges::split;
 use crate::github::{Forge, GitHub, Repo, TagRef};
 
 const RELEASED_BY: &str = "https://dotcom.releases.github.com";
@@ -310,7 +311,7 @@ fn is_build(
     trust: &Trust,
 ) -> Result<()> {
     let path = text(said, "/predicate/buildDefinition/externalParameters/workflow/path");
-    let who = format!("https://github.com/{}/{path}@refs/tags/{name}", repo.full_name);
+    let who = format!("https://github.com/{}/{path}@refs/tags/{name}", split(&repo.full_name).1);
     let signed: Bundle = serde_json::from_value(bundle.clone())?;
     let result = verify(Sha256Hash::from_hex(sha256)?, &signed, &VerificationPolicy::new(who, ACTIONS), &trust.public)?;
     // The certificate says where it ran. The statement itself was written by the workflow.
