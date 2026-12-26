@@ -273,7 +273,7 @@ impl GitHub {
                     answer.json().await.with_context(|| format!("GitHub's answer about {repo}{path}"))?,
                 )),
                 404 => Ok(Answer::Missing),
-                403 | 429 if left == Some(0) => bail!(used_up(again)),
+                403 | 429 if left == Some(0) => bail!(used_up(again, token.is_some())),
                 401 | 403 if token.is_some() => {
                     Err(self.turned_away(repo, status, answer.headers().contains_key("x-github-sso")).into())
                 }
@@ -335,15 +335,21 @@ fn owner(repo: &str) -> &str {
 }
 
 /// GitHub counts what comes from one internet connection, for public repositories too.
-fn used_up(again: Option<u64>) -> String {
+fn used_up(again: Option<u64>, token: bool) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let wait = match again.map(|t| t.saturating_sub(now).div_ceil(60)) {
         None => "later".to_string(),
         Some(0 | 1) => "in a minute".to_string(),
         Some(n) => format!("in {n} minutes"),
     };
+    if token {
+        return format!(
+            "GitHub answers a limited number of questions an hour, and yours are used up. Try again {wait}"
+        );
+    }
     format!(
-        "GitHub answers a limited number of questions an hour from one connection, and they are used up. Try again {wait}"
+        "GitHub answers 60 questions an hour from one connection, and they are used up. Try again {wait}, or set \
+         GITHUB_TOKEN, which allows many more"
     )
 }
 
