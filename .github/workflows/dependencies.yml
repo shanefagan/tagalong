@@ -1,0 +1,32 @@
+# What tagalong is built from: nothing with a known vulnerability, and only licences and sources that fit (deny.toml).
+# Once a week as well, since a vulnerability can become known without anybody changing something here. It isn't part of
+# ci.yml, so that such news can't hold up a release that fixes something else.
+name: Dependencies
+
+on:
+  push:
+    branches: ["**"]
+    paths: [Cargo.toml, Cargo.lock, deny.toml, .github/workflows/dependencies.yml]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock, deny.toml, .github/workflows/dependencies.yml]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_DENY: 0.22.3 # raised by hand
+
+jobs:
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends just
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo install --locked "cargo-deny@$CARGO_DENY"
+      - run: just deny
