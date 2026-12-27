@@ -1,0 +1,37 @@
+# What tagalong's dependencies may be: `just deny`, which CI runs for every push and once a week.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+
+[advisories]
+# A known vulnerability is an error, wherever it is. That nobody maintains something any more only is for what
+# tagalong uses itself, since it can't choose the rest.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# The program is linked statically, so all of it goes into the packages. These all let it stay MIT.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+# Only crates.io
+unknown-registry = "deny"
+unknown-git = "deny"

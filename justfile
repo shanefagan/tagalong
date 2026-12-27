@@ -7,6 +7,10 @@ check:
     cargo clippy --all-targets --locked -- -D warnings
     cargo test --locked
 
+# Dependencies: no known vulnerabilities, and only licences and sources that fit (deny.toml). Needs cargo-deny
+deny:
+    cargo deny --locked check
+
 # Build it and put it into ~/.cargo/bin
 install:
     cargo install --path . --locked

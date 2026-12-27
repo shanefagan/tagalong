@@ -4,10 +4,12 @@
 mod blocker;
 mod brings;
 mod commands;
+mod completion;
 mod follow;
 mod forges;
 mod github;
 mod keys;
+mod manual;
 mod package;
 mod proof;
 mod secret;
@@ -24,7 +26,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueHint};
+use clap_complete::engine::ArgValueCompleter;
 
 use crate::commands::Session;
 use crate::follow::Desk;
@@ -54,6 +57,7 @@ enum Command {
     /// Say what a repository's packages would bring to this system, without following or installing it
     Look {
         /// Its address: https://github.com/owner/name, https://gitlab.com/group/project …
+        #[arg(add = ArgValueCompleter::new(completion::addresses))]
         repo: String,
         /// Only this package, where a release has several (can be repeated)
         #[arg(long = "package", value_name = "NAME")]
@@ -65,9 +69,10 @@ enum Command {
     /// Follow a repository, and install its package if it isn't there
     Add {
         /// Its address: https://github.com/owner/name, https://gitlab.com/group/project …
+        #[arg(add = ArgValueCompleter::new(completion::addresses))]
         repo: String,
         /// The fingerprint of the maintainer's key, if you know it (from their README, say), or a file with the key
-        #[arg(long)]
+        #[arg(long, value_hint = ValueHint::FilePath)]
         key: Option<String>,
         /// The account whose key signs, if it isn't the owner's
         #[arg(long, value_name = "ACCOUNT")]
@@ -97,6 +102,7 @@ enum Command {
     /// Check and install newer releases
     Update {
         /// Only these: their addresses, or the ends of them, such as owner/name
+        #[arg(add = ArgValueCompleter::new(completion::followed))]
         repos: Vec<String>,
         /// Download and check everything, but install nothing
         #[arg(long)]
@@ -110,6 +116,7 @@ enum Command {
     /// place. GitHub wants you to be signed in for that: gh auth login
     Try {
         /// One that you follow: its address, or the end of it, such as owner/name
+        #[arg(add = ArgValueCompleter::new(completion::followed))]
         repo: String,
         /// Another branch than the main one
         #[arg(long)]
@@ -133,6 +140,7 @@ enum Command {
     /// For your own project: sign the files of a release that a workflow built and left as a draft, and publish it
     Sign {
         /// Its address: https://github.com/owner/name
+        #[arg(add = ArgValueCompleter::new(completion::addresses))]
         repo: String,
         /// Such as v1.2.3
         tag: String,
@@ -145,9 +153,10 @@ enum Command {
     /// Stop following a repository. Its packages stay installed
     Remove {
         /// Its address, or the end of it: owner/name
+        #[arg(add = ArgValueCompleter::new(completion::followed))]
         repo: String,
     },
-    /// Keep a token from GitHub that reads somebody's private repositories. It is used for nothing else
+    /// Keep a token from GitHub that reads somebody's private repositories. Only that and `try` use it
     Login {
         /// Whose repositories: https://github.com/owner
         owner: String,
@@ -157,6 +166,13 @@ enum Command {
         /// The same address
         owner: String,
     },
+    /// Print what a shell needs to complete tagalong's commands and what you follow. Packages bring it along
+    Completions {
+        /// For which one
+        shell: completion::Shell,
+    },
+    #[command(hide = true)]
+    Man,
     #[command(hide = true)]
     InstallChecked { files: Vec<String> },
 }
@@ -174,6 +190,7 @@ fn end_with_the_pipe() {
 }
 
 fn main() -> ExitCode {
+    completion::answer(Cli::command);
     end_with_the_pipe();
     match run(Cli::parse().command) {
         Ok(code) => ExitCode::from(code),
@@ -203,6 +220,14 @@ fn run(command: Command) -> Result<u8> {
         Command::InstallChecked { files } => return Ok(u8::from(!package::install_checked(files)?)),
         Command::Skill => {
             print!("{}", include_str!("../skills/tagalong/SKILL.md"));
+            return Ok(0);
+        }
+        Command::Completions { shell } => {
+            std::io::stdout().write_all(&completion::script(*shell)?)?;
+            return Ok(0);
+        }
+        Command::Man => {
+            print!("{}", manual::page(Cli::command()));
             return Ok(0);
         }
         Command::Sign { repo, tag, yes } => return sign::command(repo, tag, *yes),
@@ -248,6 +273,8 @@ fn run(command: Command) -> Result<u8> {
         Command::Remove { repo } => session.remove(&repo),
         Command::InstallChecked { .. }
         | Command::Skill
+        | Command::Completions { .. }
+        | Command::Man
         | Command::Sign { .. }
         | Command::Login { .. }
         | Command::Logout { .. } => unreachable!("done above"),

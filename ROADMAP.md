@@ -31,7 +31,8 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 - [x] `tagalong sign`: a signature on each package and on the list of checksums, made on the maintainer's computer
 - [x] The first release of tagalong that has them (0.3.0)
 - [ ] The first release of Blocker that has them
-- [ ] The same for bpfrag and chimp, whose workflows have no build record yet
+- [x] The same for bpfrag (0.20.0)
+- [ ] And for chimp, whose workflow is ready
 
 **Apps with less rights**
 
@@ -42,13 +43,15 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 
 - [ ] A changelog in the repository; until now the notes are only in the tags
 - [ ] The stable parts written down, with a test that notices when one changes
-- [ ] Man page, and completions for fish, bash and zsh
+- [x] Man page, and completions for fish, bash and zsh that know what you follow
 - [x] `SECURITY.md`: what counts as a hole, and where to report it
 - [x] [What tagalong expects of a repository](docs/your-repository.md), for people and for agents
 - [x] A review of everything, for security, sense and style ([what it found](#the-review-of-december-2026))
 - [ ] Another one by somebody who didn't write it, before 1.0
-- [ ] CI that compares the dependencies with the known vulnerabilities (none on 2026-12-26, by hand)
-- [ ] The dependencies that Dependabot wants to update. Those that check signatures by hand, with a look at what changed
+- [x] CI that compares the dependencies with the known vulnerabilities, for every change and once a week
+- [x] Newer major versions of the dependencies
+- [ ] The packages hold the code of some 300 libraries, whose licences want to be named with it. A file that does, made
+      when the packages are built
 
 ## The review of December 2026
 

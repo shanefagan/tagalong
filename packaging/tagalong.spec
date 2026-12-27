@@ -27,5 +27,9 @@ cp -r %{tree}/. %{buildroot}/
 /usr/bin/tagalong
 /usr/lib/systemd/user/tagalong.service
 /usr/lib/systemd/user/tagalong.timer
+/usr/share/fish/vendor_completions.d/tagalong.fish
+/usr/share/bash-completion/completions/tagalong
+/usr/share/zsh/site-functions/_tagalong
+/usr/share/man/man1/tagalong.1.gz
 %doc /usr/share/doc/tagalong
 %license /usr/share/licenses/tagalong

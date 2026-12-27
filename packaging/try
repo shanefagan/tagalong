@@ -17,6 +17,16 @@ yes_to() {
     (trap '' PIPE && while echo y; do sleep 1; done 2>/dev/null || true) | script -qec "$*" /dev/null | tr -d '\r'
 }
 
+# What Tab makes of "tagalong remove bl", with the file that the package brought
+completes() {
+    # shellcheck source=/dev/null
+    . /usr/share/bash-completion/completions/tagalong
+    COMP_WORDS=(tagalong remove bl) COMP_CWORD=2 COMP_TYPE=9
+    _clap_complete_tagalong tagalong bl remove
+    echo "tagalong remove bl<Tab>: ${COMPREPLY[*]}"
+    [[ ${COMPREPLY[*]} == blocker ]]
+}
+
 say "Install tagalong on $PRETTY_NAME"
 case " $ID ${ID_LIKE:-} " in
     *" arch "*)
@@ -61,6 +71,7 @@ say "Follow it, with $package $before installed"
 old
 if ! declare -F has >/dev/null; then
     tagalong add https://github.com/$repo --package $package --key $key --no-install
+    completes
     exit 0
 fi
 echo "$package $(has)"
@@ -68,6 +79,7 @@ tagalong add https://github.com/$repo --package $package --key $key --no-install
 code=0
 tagalong check || code=$?
 [[ $code == 10 ]]
+completes
 
 say "Update"
 yes_to tagalong update

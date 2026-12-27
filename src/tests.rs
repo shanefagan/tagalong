@@ -20,6 +20,7 @@ use crate::proof::{Level, TagCheck, Trust, check_tag};
 use crate::secret::{Kept, Secrets};
 use crate::store::{Followed, Store};
 
+mod shell;
 mod trial;
 
 const KEY: &str = "351BB1F42821DB17E8150A8F4E29164D00A85202";

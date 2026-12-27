@@ -30,6 +30,16 @@ install -Dm644 -t "$tree/usr/lib/systemd/user" packaging/tagalong.service packag
 install -Dm644 -t "$tree/usr/share/doc/tagalong" README.md
 install -Dm644 -t "$tree/usr/share/licenses/tagalong" LICENSE
 [[ $("$tree/usr/bin/tagalong" --version) == "tagalong $version" ]]
+bring() { # what the program prints about itself, into a file
+    mkdir -p "$(dirname "$tree/$2")"
+    # shellcheck disable=SC2086
+    "$tree/usr/bin/tagalong" $1 > "$tree/$2"
+}
+bring man usr/share/man/man1/tagalong.1
+gzip -9n "$tree/usr/share/man/man1/tagalong.1"
+bring "completions fish" usr/share/fish/vendor_completions.d/tagalong.fish
+bring "completions bash" usr/share/bash-completion/completions/tagalong
+bring "completions zsh" usr/share/zsh/site-functions/_tagalong
 rm -rf dist
 mkdir dist
 
@@ -54,6 +64,7 @@ deb=$work/deb
 cp -R "$tree" "$deb"
 mv "$deb/usr/share/licenses/tagalong/LICENSE" "$deb/usr/share/doc/tagalong/copyright"
 rm -r "$deb/usr/share/licenses"
+mv "$deb/usr/share/zsh/site-functions" "$deb/usr/share/zsh/vendor-completions"
 mkdir "$deb/DEBIAN"
 arch=$(dpkg --print-architecture)
 cat > "$deb/DEBIAN/control" <<END

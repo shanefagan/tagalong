@@ -26,6 +26,7 @@ You are asked once for each maintainer: the next repository of theirs that is si
 | `tagalong update` | check and install newer releases (`--dry-run`: only check; `--wait`: until there is one) |
 | `tagalong look ADDRESS` | say what its packages would bring, without following or installing anything |
 | `tagalong try owner/name` | install what was built from its newest commit, before there is a release, see [below](#before-there-is-a-release) |
+| `tagalong completions fish` | what a shell needs for Tab, also for `bash` and `zsh`. The packages bring it, and `man tagalong` |
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
 | `tagalong login https://github.com/owner` | keep a token that reads their private repositories (`logout` forgets it) |
