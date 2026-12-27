@@ -1,6 +1,7 @@
 //! Following a repository: which packages, whether they may be trusted, whether they are newer.
 
 use std::cell::OnceCell;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -747,7 +748,16 @@ impl Desk<'_> {
 /// Packages can be larger than what you want to have in memory.
 pub fn sha256_of(path: &Path) -> std::io::Result<String> {
     let mut hash = Sha256::new();
-    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    let mut file = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(path)?);
+    loop {
+        let part = file.fill_buf()?;
+        if part.is_empty() {
+            break;
+        }
+        hash.update(part);
+        let read = part.len();
+        file.consume(read);
+    }
     Ok(hex::encode(hash.finalize()))
 }
 

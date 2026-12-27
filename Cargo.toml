@@ -9,20 +9,20 @@ repository = "https://github.com/shanefagan/tagalong"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 pgp = { version = "0.23", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-rpassword = "7"
+rpassword = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 sigstore-trust-root = { version = "0.18", default-features = false, features = ["tuf", "rustls"] }
 sigstore-verify = { version = "0.18", default-features = false, features = ["aws-lc-rs"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
-toml = "0.9"
+toml = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
