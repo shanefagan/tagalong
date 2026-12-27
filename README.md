@@ -243,4 +243,4 @@ once a user accepts it.
   limit how much one internet connection may ask its API in an hour (60 questions). `check` doesn't use it for them;
   adding or updating a repository takes about six. If you need more, set `GITHUB_TOKEN`.
 
-MIT licence.
+MIT licence. The packages also have the licences of the libraries that are part of the program.

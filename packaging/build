@@ -29,6 +29,7 @@ install -Dm755 "target/$target/release/tagalong" "$tree/usr/bin/tagalong"
 install -Dm644 -t "$tree/usr/lib/systemd/user" packaging/tagalong.service packaging/tagalong.timer
 install -Dm644 -t "$tree/usr/share/doc/tagalong" README.md
 install -Dm644 -t "$tree/usr/share/licenses/tagalong" LICENSE
+packaging/licenses "$target" "$tree/usr/share/licenses/tagalong"
 [[ $("$tree/usr/bin/tagalong" --version) == "tagalong $version" ]]
 bring() { # what the program prints about itself, into a file
     mkdir -p "$(dirname "$tree/$2")"
@@ -63,6 +64,7 @@ cp "$work"/arch/*.pkg.tar.zst dist/
 deb=$work/deb
 cp -R "$tree" "$deb"
 mv "$deb/usr/share/licenses/tagalong/LICENSE" "$deb/usr/share/doc/tagalong/copyright"
+mv "$deb"/usr/share/licenses/tagalong/* "$deb/usr/share/doc/tagalong"
 rm -r "$deb/usr/share/licenses"
 mv "$deb/usr/share/zsh/site-functions" "$deb/usr/share/zsh/vendor-completions"
 mkdir "$deb/DEBIAN"

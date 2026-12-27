@@ -50,8 +50,7 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 - [ ] Another one by somebody who didn't write it, before 1.0
 - [x] CI that compares the dependencies with the known vulnerabilities, for every change and once a week
 - [x] Newer major versions of the dependencies
-- [ ] The packages hold the code of some 300 libraries, whose licences want to be named with it. A file that does, made
-      when the packages are built
+- [x] The licences of the 253 libraries whose code is in the program, in every package
 
 ## The review of December 2026
 

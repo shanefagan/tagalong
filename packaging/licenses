@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""The licences of the code that is linked into the program: packaging/licenses TARGET DIRECTORY
+
+Writes THIRD-PARTY.txt with the texts that the libraries bring along, and next to it what covers Rust's standard library
+and, for a musl target, the C library. It fails if a text is missing, so that no package goes out without it.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+HEAD = """\
+tagalong is under the MIT licence, see LICENSE. Its program also holds the code of these libraries, each under the
+licence whose text follows. Where there is a choice, it is MIT, if the library has that text. The source of each is at
+the address given.
+"""
+
+
+def run(*argv):
+    return subprocess.run(argv, check=True, capture_output=True, text=True).stdout
+
+
+def linked(target):
+    """The libraries that end up in the program: not those for tests, for building, or that only write code."""
+    data = json.loads(run("cargo", "metadata", "--format-version=1", "--locked", f"--filter-platform={target}"))
+    packages = {p["id"]: p for p in data["packages"]}
+    needs = {n["id"]: n["deps"] for n in data["resolve"]["nodes"]}
+    root = data["resolve"]["root"]
+    seen, todo = {root}, [root]
+    while todo:
+        for dep in needs[todo.pop()]:
+            package = packages[dep["pkg"]]
+            for_macros = any("proc-macro" in t["kind"] for t in package["targets"])
+            if dep["pkg"] in seen or for_macros or all(k["kind"] for k in dep["dep_kinds"]):
+                continue
+            seen.add(dep["pkg"])
+            todo.append(dep["pkg"])
+    return sorted((packages[i] for i in seen - {root}), key=lambda p: (p["name"], p["version"]))
+
+
+def texts(package):
+    """The licence that applies, from the files of a library, and notices that have to stay with it."""
+    here = Path(package["manifest_path"]).parent
+    found = [f for f in here.iterdir() if re.match(r"(un)?licen[cs]e|copying|copyright|notice", f.name, re.IGNORECASE)]
+    if package["license_file"]:
+        found.append(here / package["license_file"])
+    files = {f for d in found for f in (d.iterdir() if d.is_dir() else [d]) if f.is_file()}
+    read = {f.name: f.read_text(errors="replace").strip() for f in sorted(files)}
+    choice = re.split(r"\s+OR\s+|/", package["license"] or "")
+    if "MIT" in choice and " AND " not in package["license"]:
+        words = "permission is hereby granted, free of charge"
+        mit = [n for n, t in read.items() if words in " ".join(t.lower().split())]
+        if mit:
+            return [t for n, t in read.items() if n in mit or n.lower().startswith("notice")]
+    if read:
+        return list(read.values())
+    if "Apache-2.0" in choice:
+        return [(rust() / "licenses/Apache-2.0.txt").read_text().strip()]
+    sys.exit(f"{package['name']} {package['version']} ({package['license']}) has no text of its licence")
+
+
+def rust():
+    return Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
+
+
+def main(target, directory):
+    under = defaultdict(list)
+    libraries = linked(target)
+    for p in libraries:
+        name = f"{p['name']} {p['version']} ({p['license']}), https://crates.io/crates/{p['name']}/{p['version']}"
+        for text in texts(p):
+            under[" ".join(text.split())].append((name, text))
+    out = [HEAD]
+    for same in sorted(under.values(), key=lambda s: (-len(s), s[0][0])):
+        out.append("=" * 80 + "\n" + "\n".join(name for name, _ in same) + "\n\n" + same[0][1] + "\n")
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "THIRD-PARTY.txt").write_text("\n".join(out))
+    shutil.copyfile(rust() / "COPYRIGHT-library.html", directory / "rust-library.html")
+    if "musl" in target:
+        shutil.copyfile("/usr/share/doc/musl/copyright", directory / "musl.txt")
+    print(f"The licences of {len(libraries)} libraries, {len(under)} different texts")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
