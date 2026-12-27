@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::ask;
 use crate::follow::{Sums, is_sums, repo_name, signs};
 use crate::forges::{Forges, GITHUB, split};
-use crate::github::{Building, Forge, GitHub, Repo, from_gh};
+use crate::github::{Building, Forge, GitHub, NoTag, Repo, from_gh};
 use crate::keys;
 use crate::proof::{self, Level, TagCheck, Trust};
 use crate::store::cache_dir;
@@ -116,7 +116,13 @@ impl Bench<'_> {
         let repo = self.forge.repo(name)?;
         let name = &repo.full_name;
 
-        let object = self.forge.tag(name, tag)?;
+        let object = self.forge.tag(name, tag).map_err(|e| match e.is::<NoTag>() {
+            true => anyhow!(
+                "{e} yet, and a workflow only builds the release once it's there. Make it with git tag -s {tag}, then \
+                 git push origin {tag}, and run this again"
+            ),
+            false => e,
+        })?;
         let signed = proof::check_tag(tag, &object, &self.my_keys()?, None)?;
         let TagCheck::Signed { by, .. } = &signed else {
             bail!("the tag {tag} isn't signed with a key that you have here");

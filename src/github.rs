@@ -207,6 +207,18 @@ impl std::fmt::Display for SignIn {
 
 impl std::error::Error for SignIn {}
 
+/// Nobody pushed such a tag.
+#[derive(Debug)]
+pub struct NoTag(pub String);
+
+impl std::fmt::Display for NoTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoTag {}
+
 type Find = Box<dyn Fn(&str) -> Option<String>>;
 
 /// When a release was asked for, and whether it was there.
@@ -673,7 +685,7 @@ impl Forge for GitHub {
             verification: Verification,
         }
         let Answer::Found(Ref { object }) = self.api(repo, &format!("/git/ref/tags/{}", encoded(name)))? else {
-            bail!("{repo} has no tag {name}");
+            bail!(NoTag(format!("{repo} has no tag {name}")));
         };
         if object.kind != "tag" {
             return Ok(TagRef::Light);

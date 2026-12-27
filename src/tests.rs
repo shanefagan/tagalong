@@ -7,13 +7,13 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 
 use crate::brings::{Brings, Contents};
 use crate::commands::Session;
 use crate::follow::{Ask, Checked, Desk, repo_name};
-use crate::github::{Asset, Building, Built, Commit, Forge, GitHub, Release, Repo, SignIn, Tag, TagRef};
+use crate::github::{Asset, Building, Built, Commit, Forge, GitHub, NoTag, Release, Repo, SignIn, Tag, TagRef};
 use crate::keys::{is_in, key_in, renewed, revoked, tidy_fingerprint, who_signed_file};
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
 use crate::proof::{Level, TagCheck, Trust, check_tag};
@@ -129,7 +129,8 @@ impl Forge for Fake {
         let there = !tag.ends_with("(none)");
         Ok(there.then(|| Release { tag_name: name.into(), prerelease, ..self.release.clone() }))
     }
-    fn tag(&self, _: &str, _: &str) -> Result<TagRef> {
+    fn tag(&self, repo: &str, name: &str) -> Result<TagRef> {
+        ensure!(name != "v9", NoTag(format!("{repo} has no tag {name}")));
         Ok(self.tag.clone())
     }
     fn attestations(&self, _: &str, _: &str) -> Result<Vec<Value>> {
@@ -953,6 +954,8 @@ fn a_token_is_used_for_its_owners_private_repositories_only() {
     );
     assert!(why(github.latest_tag("other/secret")).contains("tagalong login https://github.com/other"));
     assert_eq!(net.heard(), ["api /repos/other/secret -", "site /other/secret/releases/latest -"]);
+    assert!(github.tag("me/open", "v9").unwrap_err().is::<NoTag>());
+    net.heard();
     github.private("other/secret");
     let e = github.latest_tag("other/secret").unwrap_err();
     assert!(e.downcast_ref::<SignIn>().is_some() && e.to_string().contains("there is no token for other"));
@@ -1602,6 +1605,8 @@ fn nothing_is_signed_that_isnt_from_the_tag() {
     assert!(why(shop.sign(|_| Level::Build)).contains("v1.0 isn't signed with a key that you have here"));
     let without = crate::sign::Bench { gh: "/nowhere/gh".into(), ..shop.bench(|_| Level::Build) };
     assert!(why(without.sign("github.com/me/x", "v1.0", &shop.path("work"))).contains("sign in once: gh auth login"));
+    let early = why(shop.bench(|_| Level::Build).sign("github.com/me/x", "v9", &shop.path("work")));
+    assert!(early.contains("has no tag v9 yet") && early.contains("git push origin v9, and run this again"), "{early}");
     let elsewhere = shop.bench(|_| Level::Build).sign("gitlab.com/me/x", "v1.0", &shop.path("work"));
     assert!(why(elsewhere).contains("only releases on GitHub"));
     assert_eq!(shop.draft(), before);
@@ -1875,6 +1880,7 @@ fn the_guide_has_the_words_that_are_said() {
         include_str!("package.rs"),
         include_str!("trial.rs"),
         include_str!("commands.rs"),
+        include_str!("github.rs"),
     ]
     .concat();
     // as they are in the program: over several lines, and with something in the gaps

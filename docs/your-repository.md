@@ -296,4 +296,5 @@ maintainers](https://github.com/shanefagan/blocker/blob/main/docs/policy.md#for-
 | none of the last … commits on … is signed with the key you trust | From `tagalong try`: see [between releases](#between-releases) |
 | GitHub ran nothing for … | From `tagalong try`: no workflow ran when that commit was pushed. It may be too new (`--wait`), or was pushed together with newer ones |
 | the workflows for … kept no files | From `tagalong try`: add `actions/upload-artifact`. GitHub deletes what it kept after 90 days, or sooner |
+| … has no tag … yet | From `tagalong sign`: make the tag and push it first. That is what starts the workflow |
 | nothing shows that … was built from … | From `tagalong sign`: a file in the draft has no build record. Attest every file that you upload |
