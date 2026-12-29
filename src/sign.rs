@@ -1,8 +1,9 @@
-//! The maintainer's side: signs the files of a release that a workflow built, and publishes it.
+//! The maintainer's side: signs what a workflow built for a release, and publishes it.
 //!
-//! The key stays on this computer, since whoever gets into the account could use one that a workflow has. So the
+//! One signature on the list of checksums is as good as one for each file, and leaves a page on which people still
+//! find what they came for. The key stays on this computer, since whoever gets into the account could use one that a workflow has. So the
 //! workflow stops at a draft. A signature says "this is mine", and the files come from somewhere else: that is why
-//! each one has to be proven to come from the signed tag before it gets one.
+//! each one has to be proven to come from the signed tag before it gets into the list.
 //!
 //! `gpg` signs, and asks for the passphrase as usual. GitHub's own program `gh` does everything that changes something.
 //! tagalong borrows its token, but only to read.
@@ -43,6 +44,56 @@ pub struct Bench<'a> {
 struct Draft {
     is_draft: bool,
     url: String,
+}
+
+/// What was signed.
+pub struct Done {
+    pub page: String,
+    pub repo: String,
+    pub key: String,
+    /// The signed list of checksums.
+    pub list: String,
+    pub files: Vec<String>,
+}
+
+/// Where in the notes the part about installing goes, if not at the end.
+const HERE: &str = "<!-- tagalong -->";
+
+impl Done {
+    /// The notes with a part about installing it. None if they have that.
+    pub fn notes(&self, body: &str) -> Option<String> {
+        let (repo, key, list) = (&self.repo, &self.key, &self.list);
+        let follow = format!("tagalong add https://{repo}");
+        if body.contains(&follow) {
+            return None;
+        }
+        let has = |end: &[&str]| self.files.iter().any(|f| end.iter().any(|end| f.ends_with(end)));
+        let mut on: Vec<&str> = Vec::new();
+        for (end, names) in [
+            (&[".pkg.tar.zst", ".pkg.tar.xz"][..], &["Arch"][..]),
+            (&[".deb"], &["Debian", "Ubuntu"]),
+            (&[".rpm"], &["Fedora"]),
+        ] {
+            on.extend(if has(end) { names } else { &[] });
+        }
+        let on = match &on[..] {
+            [] => return None, // nothing that tagalong could install
+            [one] => one.to_string(),
+            [some @ .., last] => format!("{} and {last}", some.join(", ")),
+        };
+        let part = format!(
+            "## Install it, and keep it up to date\n\n\
+             [tagalong](https://github.com/shanefagan/tagalong) checks who made the package, hands it to your package \
+             manager, and tells you when there is a new version. On {on}:\n\n\
+             ```\n{follow} --key {key}\n```\n\n\
+             Without it: download the package and `{list}`. `gpg --verify {list}` says who signed the checksums, which \
+             has to be the key above, and `sha256sum -c --ignore-missing {list}` compares the package with them."
+        );
+        Some(match body.split_once(HERE) {
+            Some((before, after)) => format!("{}\n\n{part}\n\n{}", before.trim_end(), after.trim_start()),
+            None => format!("{}\n\n{part}\n", body.trim_end()),
+        })
+    }
 }
 
 /// What `gh` or `gpg` printed.
@@ -109,8 +160,8 @@ impl Bench<'_> {
         serde_json::from_slice(&draft).context("gh's answer about the release")
     }
 
-    /// Signs every file in the draft for `tag`. Returns where it is.
-    pub fn sign(&self, name: &str, tag: &str, dir: &Path) -> Result<String> {
+    /// Puts a signed list of the checksums into the draft for `tag`. Returns where the draft is, and which key signed.
+    pub fn sign(&self, name: &str, tag: &str, dir: &Path) -> Result<Done> {
         ensure!(split(name).0 == GITHUB, "only releases on GitHub have drafts that this could sign");
         run(Command::new(&self.gh).arg("--version"))?; // before anything else is asked
         let repo = self.forge.repo(name)?;
@@ -163,33 +214,49 @@ impl Bench<'_> {
             );
             println!("  {file}: built from {tag}");
         }
-        for (list, _) in files.iter().filter(|(f, _)| is_sums(f)) {
-            let text = std::fs::read_to_string(dir.join(list))?;
-            let sums = Sums::read(list, &text);
-            for (file, sha256) in files.iter().filter(|(f, _)| !is_sums(f)) {
+        // The workflow may have made a list. The signed one takes its place
+        let (lists, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(f, _)| is_sums(f));
+        ensure!(!files.is_empty(), "there is nothing but checksums in the draft for {tag}");
+        for (list, _) in &lists {
+            let sums = Sums::read(list, &std::fs::read_to_string(dir.join(list))?);
+            for (file, sha256) in &files {
                 ensure!(sums.of(file) == Some(sha256), "{list} doesn't have {file} as it is in the draft");
             }
         }
-
-        let mut upload = self.gh("upload", name, tag);
-        upload.arg("--clobber");
-        for (file, _) in &files {
-            // pacman wants the short form next to a package; a list is for people, too
-            let end = if is_sums(file) { ".asc" } else { ".sig" };
-            let (from, to) = (dir.join(file), dir.join(format!("{file}{end}")));
-            let mut c = self.gpg();
-            c.args(["--yes", "--local-user", &key, "--detach-sign"]);
-            if is_sums(file) {
-                c.arg("--armor");
-            }
-            run(c.arg("--output").arg(&to).arg(&from))?;
-            let by = keys::who_signed_file(&std::fs::read(&from)?, &std::fs::read(&to)?, &known)?;
-            ensure!(by.is_some_and(|by| by.fingerprint == key), "the signature for {file} doesn't check out");
-            upload.arg(to);
+        let list = lists.first().map_or("SHA256SUMS", |(list, _)| list);
+        let signed_list = format!("{list}.asc");
+        let (from, to) = (dir.join(list), dir.join(&signed_list));
+        std::fs::write(&from, files.iter().map(|(file, sha256)| format!("{sha256}  {file}\n")).collect::<String>())?;
+        run(self.gpg().args(["--yes", "--local-user", &key, "--clearsign", "--output"]).arg(&to).arg(&from))?;
+        let (inside, by) = keys::who_signed_text(&std::fs::read_to_string(&to)?, &known)?;
+        let sums = Sums::read(&signed_list, &inside);
+        ensure!(
+            by.is_some_and(|by| by.fingerprint == key) && files.iter().all(|(f, sha256)| sums.of(f) == Some(sha256)),
+            "the signature on {list} doesn't check out"
+        );
+        run(self.gh("upload", name, tag).arg("--clobber").arg(&to))?;
+        for (list, _) in &lists {
+            run(self.gh("delete-asset", name, tag).arg("--yes").arg(list))?;
         }
-        run(&mut upload)?;
-        println!("Signed {} files with {key}.", files.len());
-        Ok(draft.url)
+        println!("Signed the checksums of {} files with {key}: {signed_list}", files.len());
+        let files = files.into_iter().map(|(file, _)| file).collect();
+        Ok(Done { page: draft.url, repo: name.clone(), key, list: signed_list, files })
+    }
+
+    /// Adds to the notes how to install it, unless they say so already.
+    pub fn say_how(&self, tag: &str, done: &Done, dir: &Path) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Notes {
+            body: String,
+        }
+        let notes = run(self.gh("view", &done.repo, tag).args(["--json", "body"]))?;
+        let Notes { body } = serde_json::from_slice(&notes).context("gh's answer about the notes")?;
+        let Some(with) = done.notes(&body) else { return Ok(()) };
+        let file = dir.join("notes.md");
+        std::fs::write(&file, with)?;
+        run(self.gh("edit", &done.repo, tag).arg("--notes-file").arg(&file))?;
+        println!("The notes say how to install it with tagalong now.");
+        Ok(())
     }
 
     pub fn publish(&self, name: &str, tag: &str) -> Result<()> {
@@ -198,7 +265,7 @@ impl Bench<'_> {
 }
 
 /// `tagalong sign`
-pub fn command(repo: &str, tag: &str, yes: bool) -> Result<u8> {
+pub fn command(repo: &str, tag: &str, yes: bool, how: bool) -> Result<u8> {
     let name = repo_name(repo)?;
     // gh is signed in here, and its token isn't counted together with everybody else's questions
     let forges = Forges::new(GitHub::with_token(from_gh())?);
@@ -215,9 +282,14 @@ pub fn command(repo: &str, tag: &str, yes: bool) -> Result<u8> {
     let dir = cache.join("sign");
     let _ = std::fs::remove_dir_all(&dir);
     std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
-    let done = bench.sign(&name, tag, &dir);
+    let done = bench.sign(&name, tag, &dir).and_then(|done| {
+        if how {
+            bench.say_how(tag, &done, &dir)?;
+        }
+        Ok(done)
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    let page = done?;
+    let page = done?.page;
     if !yes && !ask("Publish it? In an immutable release, nothing can be changed afterwards.", "add --yes")? {
         println!("It is signed, and still a draft: {page}");
         return Ok(1);

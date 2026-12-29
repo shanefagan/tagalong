@@ -27,9 +27,13 @@ packages:
 try image:
     docker run --rm -e GITHUB_TOKEN -v "$PWD:/src:ro" {{ image }} bash /src/packaging/try
 
-# The notes for a tag, from CHANGELOG.md: just notes v0.6.0 > .git/TAG_NOTES; git tag -s -F .git/TAG_NOTES v0.6.0
+# The notes for a tag, from CHANGELOG.md
 notes tag:
     @packaging/notes {{ tag }}
+
+# Make a signed tag with its notes. Then: git push origin v0.6.0, and just sign v0.6.0
+tag tag: (check-tag tag)
+    packaging/notes {{ tag }} | git tag -s --cleanup=whitespace -F - {{ tag }}
 
 # Whether a tag is for the version in Cargo.toml, and CHANGELOG.md says what is new
 check-tag tag:
@@ -38,7 +42,7 @@ check-tag tag:
 
 # The last step of a release, after its tag was pushed: sign what the workflow built, and publish it
 sign tag *more:
-    cargo run --release --locked -- sign https://github.com/shanefagan/tagalong {{ tag }} {{ more }}
+    cargo run --release --locked -- sign https://github.com/shanefagan/tagalong {{ tag }} --install-notes {{ more }}
 
 # Look for new releases once a day, with a notification
 daily:

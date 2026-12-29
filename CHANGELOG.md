@@ -2,6 +2,15 @@
 
 What changed for people who use tagalong. The notes of each release are taken from here.
 
+## 0.7.1, 2026-12-29
+
+Release pages on which you find the packages again.
+
+- `tagalong sign` adds one file to a release, `SHA256SUMS.asc`, with the checksums of all packages and one signature. It
+  proves as much as a signature for each file, which made twice as many files.
+- `tagalong sign --install-notes` writes into the release's notes how to install the project with tagalong and keep it
+  up to date, and how to check a download without it.
+
 ## 0.7.0, 2026-12-29
 
 New keys, private projects on GitLab and Codeberg, and a word when something is over.

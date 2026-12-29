@@ -2,11 +2,26 @@
 """The notes of a release from CHANGELOG.md, for its tag: packaging/notes 0.6.0
 
 GitHub shows each line break in them, so what belongs together goes on one line, and links get the whole address.
+After them comes how to install it, right above the files.
 """
 
 import re
 import sys
 from pathlib import Path
+
+INSTALL = """
+## Install it, and keep it up to date
+
+Install the package for your system once, with `pacman -U`, `apt install ./…`, `dnf install ./…` or `zypper install`. \
+Then let it follow itself, and whatever else you like:
+
+```
+tagalong add https://github.com/shanefagan/tagalong --key 351BB1F42821DB17E8150A8F4E29164D00A85202
+```
+
+If you have it already: `tagalong update`. To check the first one yourself, `gpg --verify SHA256SUMS.asc` says who \
+signed the checksums, which has to be the key above, and `sha256sum -c --ignore-missing SHA256SUMS.asc` compares the \
+package with them."""
 
 version = sys.argv[1].removeprefix("v")
 changelog = (Path(__file__).parent.parent / "CHANGELOG.md").read_text()
@@ -18,3 +33,4 @@ if not found:
 text = re.sub(r"(?<!\n)\n(?!\n|- | *- )\s*", " ", found[1].strip())
 here = f"https://github.com/shanefagan/tagalong/blob/v{version}/"
 print(f"tagalong {version}\n\n" + re.sub(r"\]\((?!https?:|#)", f"]({here}", text))
+print(INSTALL)

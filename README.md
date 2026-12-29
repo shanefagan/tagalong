@@ -57,9 +57,14 @@ systemctl --user enable --now tagalong.timer
 
 It also builds with Rust and [just](https://just.systems): `just install`. That one isn't updated by itself.
 
-From 0.3.0 on, there is a signature next to each package. `gpg --verify FILE.sig` checks it, once you have the key
-(`curl https://github.com/shanefagan.gpg | gpg --import`). If the `.sig` lies next to the package, pacman checks it as
-well, and wants the key in its own keyring for that.
+To check the first package yourself, take `SHA256SUMS.asc` from the same page. It has the checksums of all of them, and
+a signature:
+
+```
+curl https://github.com/shanefagan.gpg | gpg --import
+gpg --verify SHA256SUMS.asc
+sha256sum -c --ignore-missing SHA256SUMS.asc
+```
 
 ### Several versions at the same time
 
@@ -233,11 +238,12 @@ supported yet. A private repository needs a signed `SHA256SUMS`, or signed tags 
 - Publish packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in releases, and sign your tags: `git tag -s v1.2.3`.
 - Have your public key in your account, and its fingerprint in your README, where it can be compared.
 - If GitHub builds the packages, add `actions/attest-build-provenance` to the workflow. That is enough for tagalong.
-- To have a signature on each package too, which anybody can check without tagalong, let the workflow stop at a draft,
-  and finish with `tagalong sign https://github.com/you/project v1.2.3`. It checks that each file was built from your
-  tag, signs all of them, and publishes after asking you.
-- If you build them yourself, or aren't on GitHub, sign the list of their checksums, and upload both files:
-  `sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS`, `gpg --armor --detach-sign SHA256SUMS`.
+- To have a signature that anybody can check without tagalong, let the workflow stop at a draft, and finish with
+  `tagalong sign https://github.com/you/project v1.2.3`. It checks that each file was built from your tag, adds one
+  signed list of the checksums, and publishes after asking you. With `--install-notes`, the page also says how to install
+  your project and keep it up to date.
+- If you build them yourself, or aren't on GitHub, sign the list of their checksums, and upload `SHA256SUMS.asc`:
+  `sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS`, `gpg --clearsign SHA256SUMS`.
 
 Never give your key to a workflow. Whoever gets into the account would have it too.
 

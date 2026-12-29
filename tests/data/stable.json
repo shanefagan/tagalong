@@ -52,6 +52,7 @@
       "<repo>"
     ],
     "sign": [
+      "--install-notes",
       "--yes",
       "<repo>",
       "<tag>"

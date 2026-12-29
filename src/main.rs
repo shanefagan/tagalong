@@ -140,13 +140,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// For your own project: sign the files of a release that a workflow built and left as a draft, and publish it
+    /// For your own project: check and sign what a workflow built and left as the draft of a release, and publish it
     Sign {
         /// Its address: https://github.com/owner/name
         #[arg(add = ArgValueCompleter::new(completion::addresses))]
         repo: String,
         /// Such as v1.2.3
         tag: String,
+        /// Say in the release's notes how to install it with tagalong, at the end or in place of <!-- tagalong -->
+        #[arg(long)]
+        install_notes: bool,
         /// Publish it without asking
         #[arg(long)]
         yes: bool,
@@ -233,7 +236,7 @@ fn run(command: Command) -> Result<u8> {
             print!("{}", manual::page(Cli::command()));
             return Ok(0);
         }
-        Command::Sign { repo, tag, yes } => return sign::command(repo, tag, *yes),
+        Command::Sign { repo, tag, yes, install_notes } => return sign::command(repo, tag, *yes, *install_notes),
         _ => {}
     }
     let secrets = Rc::new(Secrets::at(config_dir()?, true));

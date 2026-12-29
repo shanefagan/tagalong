@@ -84,16 +84,22 @@ One of these four, best first. The words are what tagalong says about each packa
 
 ### 1. "signed with this key"
 
-You sign the packages, or a list of their checksums.
+You sign a list of the checksums, or each package.
 
-- *Each package:* a detached signature next to it, with the same name and `.sig`, `.asc` or `.gpg` at the end.
-  `gpg --detach-sign project_1.2.3-1_amd64.deb`
-- *A list:* `sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS`, and `gpg --armor --detach-sign SHA256SUMS`. Both files
-  go into the release.
-  - It may be called `SHA256SUMS`, `sha256sum.txt`, `checksums.txt`, `project_1.2.3_checksums.txt` or `release.sha256`.
+- *A list* is one file more on your page, and enough for all of them:
+
+  ```
+  sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS
+  gpg --clearsign SHA256SUMS         # upload SHA256SUMS.asc, which has both in it
+  ```
+
+  - It may be called `SHA256SUMS.asc`, `sha256sum.txt.asc`, `checksums.txt.asc`, `project_1.2.3_checksums.txt.asc` or
+    `release.sha256.asc`.
   - Each line is a SHA-256 and the name of a file, as `sha256sum` writes it. If there is anything else in it, the
     signature doesn't count.
-  - `gpg --clearsign` works too.
+  - The list and a signature next to it (`gpg --armor --detach-sign SHA256SUMS`) are as good, as two files.
+- *Each package:* a detached signature next to it, with the same name and `.sig`, `.asc` or `.gpg` at the end.
+  `gpg --detach-sign project_1.2.3-1_amd64.deb`. That is twice the files, and proves the same.
 
 If GitHub builds your packages, `tagalong sign` does this for you, after checking that they are what GitHub built. See
 [the workflow](#a-workflow-that-does-it).
@@ -214,7 +220,6 @@ jobs:
       - uses: actions/checkout@v7
       - run: ./version.sh "$GITHUB_REF_NAME" # yours: fail if this tag isn't the version in the project
       - run: ./build-packages.sh # yours: puts the packages into packages/
-      - run: cd packages && sha256sum -- * > SHA256SUMS
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: packages/*
@@ -231,8 +236,12 @@ git push origin v1.2.3
 tagalong sign https://github.com/you/project v1.2.3
 ```
 
-`tagalong sign` waits for the workflow, checks each file against the record and the tag, signs them, and publishes the
-release after asking you. It needs [`gh`](https://cli.github.com), signed in once with `gh auth login`.
+`tagalong sign` waits for the workflow, and checks each file against the record and the tag. Then it adds
+`SHA256SUMS.asc`, a signed list of them all, and publishes the release after asking you. If the workflow made a list of
+its own, the signed one takes its place. It needs [`gh`](https://cli.github.com), signed in once with `gh auth login`.
+
+With `--install-notes`, it also adds a few lines to the notes: the `tagalong add` command with your key, and how to check
+a download without tagalong. They go to the end, right above the files, or to where the notes say `<!-- tagalong -->`.
 
 If you don't want that step, leave out `--draft`. The packages then count as "built from a commit signed with this
 key", which is as good for people with tagalong. Those without it have nothing to check with `gpg`.

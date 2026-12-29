@@ -15,7 +15,7 @@ use crate::commands::Session;
 use crate::follow::{Ask, Checked, Desk, repo_name};
 use crate::forges::Kind;
 use crate::github::{Asset, Building, Built, Commit, Forge, GitHub, NoTag, Release, Repo, SignIn, Tag, TagRef};
-use crate::keys::{is_in, key_in, renewed, revoked, successors, tidy_fingerprint, who_signed_file};
+use crate::keys::{is_in, key_in, renewed, revoked, successors, tidy_fingerprint, who_signed_file, who_signed_text};
 use crate::over::Notes;
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
 use crate::proof::{Level, TagCheck, Trust, check_tag};
@@ -1590,10 +1590,12 @@ const GH: &str = r#"#!/bin/sh
 [ "$1" = --version ] && exit
 here=$(dirname "$0"); what=$2; echo "$2 $3 $5" >> "$here/asked"; shift 5
 case $what in
-    view) cat "$here/view" ;;
+    view) [ "$2" = body ] && cat "$here/body" || cat "$here/view" ;;
     download) cp "$here"/draft/* "$3" ;;
     upload) shift; cp "$@" "$here/draft" ;;
-    edit) [ "$1" = --draft=false ] && echo '{"isDraft": false, "url": "https://x/v1.0"}' > "$here/view" ;;
+    delete-asset) rm "$here/draft/$2" ;;
+    edit) if [ "$1" = --notes-file ]; then cp "$2" "$here/notes"
+        else echo '{"isDraft": false, "url": "https://x/v1.0"}' > "$here/view"; fi ;;
 esac
 "#;
 
@@ -1656,7 +1658,7 @@ impl Workshop {
         self.forge.tag = TagRef::Annotated(Tag { sha, text, signature });
     }
 
-    fn sign(&self, prove: impl Fn(&str) -> Level) -> Result<String> {
+    fn sign(&self, prove: impl Fn(&str) -> Level) -> Result<crate::sign::Done> {
         let bench = self.bench(prove);
         let done = bench.sign("github.com/me/x", "v1.0", &self.path("work"));
         std::fs::remove_dir_all(self.path("work")).unwrap();
@@ -1694,22 +1696,31 @@ impl Drop for Workshop {
 }
 
 #[test]
-fn every_file_in_a_draft_gets_a_signature() {
+fn a_draft_gets_one_signed_list() {
     let Some(mut shop) = Workshop::new() else { return };
-    assert_eq!(shop.sign(|_| Level::Build).unwrap(), "https://x/untagged");
-    let signed = ["SHA256SUMS", "SHA256SUMS.asc", "x-1.0-1-any.pkg.tar.zst", "x-1.0-1-any.pkg.tar.zst.sig"];
-    assert_eq!(shop.draft(), [&signed[..], &["x_1.0_amd64.deb", "x_1.0_amd64.deb.sig"]].concat());
-    let read = |name: &str| std::fs::read(shop.path("draft").join(name)).unwrap();
-    let first = who_signed_file(b"arch", &read(signed[3]), &shop.forge.keys).unwrap().unwrap();
-    assert_eq!(first.name, "Me <me@example.org>");
-    assert!(read("SHA256SUMS.asc").starts_with(b"-----BEGIN PGP SIGNATURE"));
+    let done = shop.sign(|_| Level::Build).unwrap();
+    let [arch, deb] = ["x-1.0-1-any.pkg.tar.zst", "x_1.0_amd64.deb"];
+    assert_eq!(
+        (done.page.as_str(), done.list.as_str(), done.files),
+        ("https://x/untagged", "SHA256SUMS.asc", vec![arch.into(), deb.into()])
+    );
+    assert_eq!(shop.draft(), ["SHA256SUMS.asc", arch, deb], "and no other file more than there was");
+    let list = |shop: &Workshop| std::fs::read_to_string(shop.path("draft/SHA256SUMS.asc")).unwrap();
+    let (inside, by) = who_signed_text(&list(&shop), &shop.forge.keys).unwrap();
+    assert_eq!(by.unwrap().name, "Me <me@example.org>");
+    let sums = crate::follow::Sums::read("SHA256SUMS.asc", &inside);
+    assert_eq!(sums.of(deb), Some(hex::encode(<sha2::Sha256 as sha2::Digest>::digest("deb")).as_str()));
     let asked = std::fs::read_to_string(shop.path("asked")).unwrap();
+    let repo = shop.forge.repo.full_name.replace("github.com/", "");
     assert_eq!(
         asked,
-        shop.forge.repo.full_name.replace("github.com/", "").split(' ').fold(String::new(), |_, name| {
-            ["view", "download", "upload"].map(|what| format!("{what} v1.0 {name}\n")).concat()
-        })
+        ["view", "download", "upload", "delete-asset"].map(|what| format!("{what} v1.0 {repo}\n")).concat()
     );
+    // What others have to do with it
+    let check = "sha256sum -c --ignore-missing SHA256SUMS.asc 2>/dev/null";
+    let out = std::process::Command::new("sh").args(["-c", check]).current_dir(shop.path("draft")).output().unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{arch}: OK\n{deb}: OK\n"));
+    assert!(out.status.success());
 
     // It waits until all files are there
     let tag = || "v1.0".to_string();
@@ -1723,12 +1734,40 @@ fn every_file_in_a_draft_gets_a_signature() {
     // once more, after something went wrong halfway, and with the key that signed the tag now
     shop.tag("also@example.org");
     shop.sign(|_| Level::Build).unwrap();
-    let by = std::fs::read(shop.path("draft/x_1.0_amd64.deb.sig")).unwrap();
-    assert_eq!(who_signed_file(b"deb", &by, &shop.forge.keys).unwrap().unwrap().name, "Also me <also@example.org>");
-    assert_eq!(shop.draft().len(), 6);
+    let (_, by) = who_signed_text(&list(&shop), &shop.forge.keys).unwrap();
+    assert_eq!(by.unwrap().name, "Also me <also@example.org>");
+    assert_eq!(shop.draft().len(), 3);
 
     shop.bench(|_| Level::Build).publish("github.com/me/x", "v1.0").unwrap();
     assert!(why(shop.sign(|_| Level::Build)).contains("v1.0 is published already"));
+}
+
+#[test]
+fn the_notes_say_how_to_install_it() {
+    let done = |files: &[&str]| crate::sign::Done {
+        page: String::new(),
+        repo: "github.com/me/x".into(),
+        key: KEY.into(),
+        list: "SHA256SUMS.asc".into(),
+        files: files.iter().map(|f| f.to_string()).collect(),
+    };
+    let all = done(&["x-1-1-any.pkg.tar.zst", "x_1.deb", "x-1.rpm", "x.tar.gz"]);
+    let notes = all.notes("x 1.0\n\nNew.\n\n").unwrap();
+    assert!(notes.starts_with("x 1.0\n\nNew.\n\n## Install it, and keep it up to date\n\n"));
+    assert!(
+        notes.contains("On Arch, Debian, Ubuntu and Fedora:\n\n```\ntagalong add https://github.com/me/x --key 351B")
+    );
+    assert_eq!(all.notes(&notes), None, "it is there already");
+    let between = all.notes("New.\n\n<!-- tagalong -->\n## Which file?\n").unwrap();
+    assert!(between.starts_with("New.\n\n## Install it") && between.ends_with(" with them.\n\n## Which file?\n"));
+    assert!(done(&["x.deb"]).notes("").unwrap().contains("On Debian and Ubuntu:"));
+    assert!(done(&["x.pkg.tar.xz"]).notes("").unwrap().contains("On Arch:"));
+    assert_eq!(done(&["x.tar.gz"]).notes("New."), None);
+
+    let Some(shop) = Workshop::new() else { return };
+    std::fs::write(shop.path("body"), r#"{"body": "x 1.0\n\nNew."}"#).unwrap();
+    shop.bench(|_| Level::Build).say_how("v1.0", &all, &shop.path("work")).unwrap();
+    assert_eq!(std::fs::read_to_string(shop.path("notes")).unwrap(), notes);
 }
 
 #[test]
