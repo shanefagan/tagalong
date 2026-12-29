@@ -41,9 +41,12 @@ A report that something in a package should be shown, and isn't, is welcome as a
 
 - Files are downloaded and checked as you. Root only copies them, compares each copy's SHA-256 with the one that was
   checked, and starts the package manager. It reads their versions, to know what to ask it for.
+- An Arch package that is made from an RPM is made as you, after the signature inside the RPM was checked, and only from
+  what that signature covers.
 - For a signed package, nothing looks into the file before its proof is known to be as good as the last one.
 - The parts that decide are [`src/keys.rs`](src/keys.rs) (whose signature it is, and whether the key may still sign),
-  [`src/proof.rs`](src/proof.rs) (from a file to a signed tag), [`src/follow.rs`](src/follow.rs) (what may be installed)
-  and `install_checked` in [`src/package.rs`](src/package.rs) (as root).
+  [`src/proof.rs`](src/proof.rs) (from a file to a signed tag), [`src/rpm.rs`](src/rpm.rs) (the signature inside an
+  RPM), [`src/follow.rs`](src/follow.rs) (what may be installed) and `install_checked` in
+  [`src/package.rs`](src/package.rs) (as root).
 - Its own releases are signed as it expects from others. See
   [the README](README.md#install) for the key.

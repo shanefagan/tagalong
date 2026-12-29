@@ -12,6 +12,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::apps::App;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Owner {
     pub login: String,
@@ -171,6 +173,10 @@ pub trait Forge {
     /// What happens about the newest tag that `wanted` picks.
     fn building(&self, _repo: &str, _wanted: &dyn Fn(&str) -> bool) -> Result<Building> {
         Ok(Building::Unknown)
+    }
+    /// How an app is described that comes from a website of its maker's.
+    fn app(&self, _repo: &str) -> Option<&App> {
+        None
     }
     /// The last commits on a branch, the newest first.
     fn commits(&self, repo: &str, _branch: &str) -> Result<Vec<Commit>> {

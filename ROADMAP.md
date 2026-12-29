@@ -76,9 +76,8 @@ dependencies, of which none has a known vulnerability.
 
 - **Packages from elsewhere, in a sandbox from the start.** Apps that their maker offers on a website of their own, and
   packages that were made for another distribution.
-  - The first step is done, on the branch [`apps`](https://github.com/shanefagan/tagalong/tree/apps). A small file says
-    where an app's list of versions is and whose key signs its RPM. The signature inside is checked, and on Arch an Arch
-    package is made from the files. Proton Mail was installed and updated that way.
+  - The first step is done: [Proton Mail](docs/apps.md), whose RPM is signed, on Fedora and openSUSE, and as a package made
+    from it on Arch.
   - The same on Debian and Ubuntu.
   - Packages from other distributions' repositories, which are signed as well.
   - What wasn't made for your distribution runs in a sandbox by itself (bwrap, through

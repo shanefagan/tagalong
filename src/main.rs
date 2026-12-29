@@ -1,6 +1,7 @@
 //! tagalong follows repositories you choose, on GitHub and elsewhere, checks who made their packages, and hands them to
 //! your distribution's package manager.
 
+mod apps;
 mod blocker;
 mod brings;
 mod commands;
@@ -13,6 +14,7 @@ mod manual;
 mod over;
 mod package;
 mod proof;
+mod rpm;
 mod secret;
 mod sign;
 mod store;

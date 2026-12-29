@@ -1,0 +1,24 @@
+# Proton Mail, from Proton's own website. docs/apps.md says what each line is for.
+website = "https://proton.me/mail"
+package = "proton-mail"
+machine = "x86_64"
+# Proton AG (Proton Mail Desktop) <contact@proton.me>, since 1.16.0
+key = "1C27DF7A717BCBCAC760A84C0DB4B0701E5FB04A"
+key-file = "https://proton.me/download/mail/linux/RPM-GPG-KEY-proton-mail"
+
+[versions]
+address = "https://proton.me/download/mail/linux/version.json"
+list = "Releases"
+version = "Version"
+day = "ReleaseDate"
+files = "File"
+file = "Url"
+# Only what everybody gets: no early versions, and none that is still being handed out bit by bit
+only = { CategoryName = "Stable", RolloutProportion = 1 }
+
+[arch]
+conflicts = ["proton-mail-bin"]
+depends = [
+    "alsa-lib", "at-spi2-core", "gtk3", "libcups", "libdrm", "libnotify", "libsecret", "libxcb", "libxtst", "mesa",
+    "nss", "xdg-utils",
+]

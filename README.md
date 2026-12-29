@@ -204,6 +204,12 @@ GitLab and Forgejo don't sign anything about the files in a release. So there th
 the package, or on the list of checksums (`SHA256SUMS`, `release.sha256` …). The key comes from the maintainer's
 account. Groups have none, and some publish their key on their website instead; download it, and use `--key FILE`.
 
+## Apps from their maker's website
+
+Some makers have their app only on their own website, with a list of versions and a signed RPM. tagalong follows those
+too, and on Arch it makes an Arch package from the RPM after checking it: `tagalong add https://proton.me/mail`.
+[Which ones it knows, and how to describe another one](docs/apps.md).
+
 ## Private repositories
 
 ```

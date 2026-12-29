@@ -22,6 +22,7 @@ use crate::proof::{Level, TagCheck, Trust, check_tag};
 use crate::secret::{Kept, Secrets, how, owner_name};
 use crate::store::{Followed, Store};
 
+mod apps;
 mod over;
 mod shell;
 mod stable;
