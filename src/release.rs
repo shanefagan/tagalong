@@ -21,7 +21,7 @@ use crate::{ask, sign};
 
 pub struct Git {
     pub dir: PathBuf,
-    /// Another place for keys than the usual one.
+    /// Another place for keys than the usual one, and nothing of your own settings, for the tests.
     pub keys: Option<PathBuf>,
 }
 
@@ -30,7 +30,7 @@ impl Git {
         let mut c = Command::new("git");
         c.current_dir(&self.dir).args(args);
         if let Some(home) = &self.keys {
-            c.env("GNUPGHOME", home);
+            c.env("GNUPGHOME", home).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         }
         c
     }
