@@ -14,6 +14,7 @@ mod manual;
 mod over;
 mod package;
 mod proof;
+mod release;
 mod rpm;
 mod secret;
 mod sign;
@@ -25,6 +26,7 @@ mod words;
 
 use std::cell::OnceCell;
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
@@ -142,7 +144,22 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// For your own project: check and sign what a workflow built and left as the draft of a release, and publish it
+    /// For your own project, in its folder: make a release of the commit you are at, all by itself. Waits for its checks,
+    /// tags it, waits for the packages, signs and publishes them. After an interruption, the same command goes on
+    Release {
+        /// Such as v1.2.3
+        tag: String,
+        /// A file with what is new in it. Without one, your editor asks for that
+        #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+        notes: Option<PathBuf>,
+        /// Say in the release's notes how to install it with tagalong, at the end or in place of <!-- tagalong -->
+        #[arg(long)]
+        install_notes: bool,
+        /// Go on without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// For your own project: only the end of that. Check and sign what a workflow built for a tag, and publish it
     Sign {
         /// Its address: https://github.com/owner/name
         #[arg(add = ArgValueCompleter::new(completion::addresses))]
@@ -239,6 +256,9 @@ fn run(command: Command) -> Result<u8> {
             return Ok(0);
         }
         Command::Sign { repo, tag, yes, install_notes } => return sign::command(repo, tag, *yes, *install_notes),
+        Command::Release { tag, notes, yes, install_notes } => {
+            return release::command(tag, notes.as_deref(), *yes, *install_notes);
+        }
         _ => {}
     }
     let secrets = Rc::new(Secrets::at(config_dir()?, true));
@@ -288,6 +308,7 @@ fn run(command: Command) -> Result<u8> {
         | Command::Completions { .. }
         | Command::Man
         | Command::Sign { .. }
+        | Command::Release { .. }
         | Command::Login { .. }
         | Command::Logout { .. } => unreachable!("done above"),
     }

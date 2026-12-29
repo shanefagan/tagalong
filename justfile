@@ -40,7 +40,12 @@ check-tag tag:
     packaging/notes {{ tag }} > /dev/null
     test "{{ tag }}" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 
-# The last step of a release, after its tag was pushed: sign what the workflow built, and publish it
+# A whole release of the commit you are at: waits for its checks, tags it, waits for the packages, signs and publishes
+release tag *more: (check-tag tag)
+    packaging/notes {{ tag }} > .git/TAG_NOTES
+    cargo run --release --locked -- release {{ tag }} --notes .git/TAG_NOTES --install-notes {{ more }}
+
+# Only its last step, after the tag was pushed: sign what the workflow built, and publish it
 sign tag *more:
     cargo run --release --locked -- sign https://github.com/shanefagan/tagalong {{ tag }} --install-notes {{ more }}
 

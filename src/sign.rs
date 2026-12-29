@@ -1,9 +1,9 @@
 //! The maintainer's side: signs what a workflow built for a release, and publishes it.
 //!
 //! One signature on the list of checksums is as good as one for each file, and leaves a page on which people still
-//! find what they came for. The key stays on this computer, since whoever gets into the account could use one that a workflow has. So the
-//! workflow stops at a draft. A signature says "this is mine", and the files come from somewhere else: that is why
-//! each one has to be proven to come from the signed tag before it gets into the list.
+//! find what they came for. The key stays on this computer, since whoever gets into the account could use one that a
+//! workflow has. So the workflow stops at a draft. A signature says "this is mine", and the files come from somewhere
+//! else: that is why each one has to be proven to come from the signed tag before it gets into the list.
 //!
 //! `gpg` signs, and asks for the passphrase as usual. GitHub's own program `gh` does everything that changes something.
 //! tagalong borrows its token, but only to read.
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::ask;
 use crate::follow::{Sums, is_sums, repo_name, signs};
 use crate::forges::{Forges, GITHUB, split};
-use crate::github::{Building, Forge, GitHub, NoTag, Repo, from_gh};
+use crate::github::{Building, Forge, GitHub, NoTag, Repo, SignIn, from_gh};
 use crate::keys;
 use crate::proof::{self, Level, TagCheck, Trust};
 use crate::store::cache_dir;
@@ -141,7 +141,7 @@ impl Bench<'_> {
     fn draft(&self, name: &str, tag: &str) -> Result<Draft> {
         let (mut said, mut looks) = (String::new(), 0);
         loop {
-            match self.forge.building(name, &|t: &str| t == tag)? {
+            match patient(self.pause, || self.forge.building(name, &|t: &str| t == tag))? {
                 Building::Failed(_, page) => bail!("there is nothing to sign, because a workflow failed: {page}"),
                 Building::Running(_, what) => {
                     if said != what {
@@ -264,11 +264,32 @@ impl Bench<'_> {
     }
 }
 
+/// Asks again when there is no answer. Somebody who waits for a quarter of an hour loses the connection at some point.
+pub fn patient<T>(pause: Duration, ask: impl Fn() -> Result<T>) -> Result<T> {
+    let mut tries = 0;
+    loop {
+        match ask() {
+            // unless only you could change something about it
+            Err(e) if tries < 8 && !e.is::<SignIn>() => tries += 1,
+            answer => return answer,
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// gh is signed in here, and its token isn't counted together with everybody else's questions.
+pub fn forges() -> Result<Forges> {
+    Ok(Forges::new(GitHub::with_token(from_gh())?))
+}
+
+pub fn needs_gh() -> Result<()> {
+    run(Command::new("gh").arg("--version")).map(drop)
+}
+
 /// `tagalong sign`
 pub fn command(repo: &str, tag: &str, yes: bool, how: bool) -> Result<u8> {
     let name = repo_name(repo)?;
-    // gh is signed in here, and its token isn't counted together with everybody else's questions
-    let forges = Forges::new(GitHub::with_token(from_gh())?);
+    let forges = forges()?;
     let (cache, trust) = (cache_dir()?, OnceCell::new());
     let prove = |repo: &Repo, signed: &TagCheck, file: &str, sha256: &str| {
         if trust.get().is_none() {

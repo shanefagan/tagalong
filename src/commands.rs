@@ -246,7 +246,7 @@ fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
     }
 }
 
-fn tell(title: &str, text: &str) {
+pub fn tell(title: &str, text: &str) {
     let _ = std::process::Command::new("notify-send")
         .args(["--app-name=tagalong", "--icon=system-software-update", "--hint=boolean:suppress-sound:true"])
         .args([title, text])

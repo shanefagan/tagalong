@@ -48,6 +48,12 @@
       "--package=",
       "<repo>"
     ],
+    "release": [
+      "--install-notes",
+      "--notes=",
+      "--yes",
+      "<tag>"
+    ],
     "remove": [
       "<repo>"
     ],

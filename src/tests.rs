@@ -24,6 +24,7 @@ use crate::store::{Followed, Store};
 
 mod apps;
 mod over;
+mod release;
 mod shell;
 mod stable;
 mod trial;
@@ -110,6 +111,9 @@ impl Forge for Fake {
         Ok(self.commits.clone())
     }
     fn built(&self, _: &str, _: &str, _: &str) -> Result<Built> {
+        if let Some(state) = self.building.borrow_mut().pop() {
+            return Ok(Built { state, ..self.built.clone() });
+        }
         Ok(self.built.clone())
     }
     fn archive(&self, _: &str, kept: &Asset, to: &mut dyn Write) -> Result<String> {

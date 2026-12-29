@@ -32,12 +32,13 @@ them. That is what it is for.
 ## Get a new version onto this computer
 
 1. Run the project's checks. Raise the version where the project keeps it, and commit (`git commit -S`).
-2. `git tag -s v1.2.3 -m "What is new"`, then `git push origin main v1.2.3`. The tag has to have the version of the
-   packages in it.
-3. If the project's workflow stops at a draft (`gh release create --draft`), the person finishes it:
-   `tagalong sign https://github.com/owner/name v1.2.3` waits for the workflow, checks the files, adds a signed list of
-   their checksums and publishes. It uses their key and can't be undone, so run it with `--yes` only if they asked you to
-   publish. `--install-notes` adds to the release's page how to install the project with tagalong.
+2. Push it: `git push origin main`. Write what is new into a file outside of the project.
+3. If the project's workflow stops at a draft (`gh release create --draft`), one command does the rest, in the project's
+   folder: `tagalong release v1.2.3 --notes FILE --install-notes`. It waits until the commit passed its checks, makes and
+   pushes the signed tag, waits for the packages, checks and signs them, and publishes. That uses the person's key and
+   can't be undone, so run it with `--yes` only if they asked you to publish, and let them run it otherwise. If it
+   stops, the same command goes on. The tag has to be the version of the packages.
+   Without a draft: `git tag -s v1.2.3 -F FILE`, then `git push origin v1.2.3`.
 4. `tagalong update owner/name --wait --dry-run` waits until the release is there (30 minutes at most, `--wait=60` for
    more), downloads it and checks it, without root. It stops as soon as a workflow for the tag fails, with a link.
    Then read the log (`gh run view RUN --log-failed`), fix it, and use the next version for the next try. Don't move

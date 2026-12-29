@@ -2,10 +2,13 @@
 
 What changed for people who use tagalong. The notes of each release are taken from here.
 
-## Not released yet
+## 0.8.0, 2026-12-29
 
-Apps from their maker's website, beginning with Proton Mail.
+A release with one command, and apps from their maker's website.
 
+- `tagalong release v1.2.3`, in the folder of your own project, does all of it: it waits until the commit passed its
+  checks, makes and pushes the signed tag, waits for the packages, signs their checksums and publishes. You are only
+  needed at the start. After an interruption, the same command goes on.
 - `tagalong add https://proton.me/mail` follows Proton Mail, straight from Proton. The signature inside their RPM is
   checked, and on Arch an Arch package is made from it. [How that works, and how to describe another
   app](docs/apps.md).

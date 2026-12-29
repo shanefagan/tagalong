@@ -30,7 +30,7 @@ You are asked once for each maintainer: the next repository of theirs that is si
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
 | `tagalong login https://github.com/owner` | keep a token that reads their private repositories, on GitLab and Codeberg too (`logout` forgets it) |
-| `tagalong sign ADDRESS v1.2.3` | for your own project: sign what a workflow built, and publish it, see [below](#for-maintainers) |
+| `tagalong release v1.2.3` | for your own project: a whole release with one command, see [below](#for-maintainers) |
 | `tagalong skill` | print a skill for AI coding agents, see [below](#your-own-projects) |
 
 The address is the one in your browser, such as `https://github.com/owner/name` or `https://gitlab.com/group/project`.
@@ -244,10 +244,17 @@ supported yet. A private repository needs a signed `SHA256SUMS`, or signed tags 
 - Publish packages (`.pkg.tar.zst`, `.deb`, `.rpm`) in releases, and sign your tags: `git tag -s v1.2.3`.
 - Have your public key in your account, and its fingerprint in your README, where it can be compared.
 - If GitHub builds the packages, add `actions/attest-build-provenance` to the workflow. That is enough for tagalong.
-- To have a signature that anybody can check without tagalong, let the workflow stop at a draft, and finish with
-  `tagalong sign https://github.com/you/project v1.2.3`. It checks that each file was built from your tag, adds one
-  signed list of the checksums, and publishes after asking you. With `--install-notes`, the page also says how to install
-  your project and keep it up to date.
+- To have a signature that anybody can check without tagalong, let the workflow stop at a draft, and make your releases
+  with one command, in the project's folder:
+
+  ```
+  tagalong release v1.2.3 --install-notes
+  ```
+
+  Your editor asks what is new, gpg for your passphrase, and you are asked once whether to go on. Then you can do
+  something else. It waits until the commit passed its checks, pushes the tag, waits for the packages, checks that each
+  was built from your tag, adds one signed list of their checksums, and publishes. A notification says when it's done.
+  With `--install-notes`, the page also says how to install your project and keep it up to date.
 - If you build them yourself, or aren't on GitHub, sign the list of their checksums, and upload `SHA256SUMS.asc`:
   `sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS`, `gpg --clearsign SHA256SUMS`.
 

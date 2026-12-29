@@ -230,17 +230,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 ```
 
-For a release:
+For a release, push the commit with the new version, and then, in the project's folder:
 
 ```
-git tag -s v1.2.3 -m "What is new"
-git push origin v1.2.3
-tagalong sign https://github.com/you/project v1.2.3
+tagalong release v1.2.3
 ```
 
-`tagalong sign` waits for the workflow, and checks each file against the record and the tag. Then it adds
-`SHA256SUMS.asc`, a signed list of them all, and publishes the release after asking you. If the workflow made a list of
-its own, the signed one takes its place. It needs [`gh`](https://cli.github.com), signed in once with `gh auth login`.
+What needs you comes first: your editor asks what is new, gpg for your passphrase, and you say once whether to go on.
+From there it goes by itself:
+
+1. It waits until everything that GitHub runs for the commit went well. If something fails, no tag is pushed, so the
+   version isn't lost.
+2. It pushes the signed tag, and waits for the workflow above.
+3. It checks each file in the draft against the record and the tag.
+4. It adds `SHA256SUMS.asc`, a signed list of them all, and publishes the release. If the workflow made a list of its own,
+   the signed one takes its place.
+
+If it was interrupted, the same command goes on from there. `--notes FILE` takes what is new from a file, and `--yes`
+leaves out the question. It needs [`gh`](https://cli.github.com), signed in once with `gh auth login`.
+
+If you make and push the tag yourself, `tagalong sign https://github.com/you/project v1.2.3` does the rest from step 2 on.
 
 With `--install-notes`, it also adds a few lines to the notes: the `tagalong add` command with your key, and how to check
 a download without tagalong. They go to the end, right above the files, or to where the notes say `<!-- tagalong -->`.
@@ -329,4 +338,4 @@ maintainers](https://github.com/shanefagan/blocker/blob/main/docs/policy.md#for-
 | GitHub ran nothing for … | From `tagalong try`: no workflow ran when that commit was pushed. It may be too new (`--wait`), or was pushed together with newer ones |
 | the workflows for … kept no files | From `tagalong try`: add `actions/upload-artifact`. GitHub deletes what it kept after 90 days, or sooner |
 | … has no tag … yet | From `tagalong sign`: make the tag and push it first. That is what starts the workflow |
-| nothing shows that … was built from … | From `tagalong sign`: a file in the draft has no build record. Attest every file that you upload |
+| nothing shows that … was built from … | From `tagalong release` or `sign`: a file in the draft has no build record. Attest every file that you upload |
