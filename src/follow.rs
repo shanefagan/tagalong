@@ -368,7 +368,11 @@ impl Desk<'_> {
             None => no_release(repo),
         };
         let (tag, latest) = self.newest(&repo.full_name, have, series)?.with_context(none)?;
-        let release = self.forge.release(&repo.full_name, &tag)?.with_context(|| no_release(repo))?;
+        // GitHub's website lists a new one a little earlier than it gives its files
+        let release = self.forge.release(&repo.full_name, &tag)?.with_context(|| {
+            let (tag, who) = (plain(&tag), self.forge.name(&repo.full_name));
+            format!("{tag} is listed, but {who} doesn't give its files yet. If it is new, try again in a few minutes")
+        })?;
         let passed_over = Some(latest).filter(|latest| *latest != release.tag_name).map(|tag| plain(&tag));
         let tag = &release.tag_name;
         ensure!(!tag.is_empty() && plain(tag) == *tag, "{} has a release with an odd tag: {tag:?}", repo.full_name);

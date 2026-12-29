@@ -250,6 +250,7 @@ pub fn tell(title: &str, text: &str) {
     let _ = std::process::Command::new("notify-send")
         .args(["--app-name=tagalong", "--icon=system-software-update", "--hint=boolean:suppress-sound:true"])
         .args([title, text])
+        .stderr(std::process::Stdio::null()) // without a desktop, there is nobody to tell
         .status();
 }
 

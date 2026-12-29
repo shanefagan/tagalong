@@ -2105,6 +2105,9 @@ fn a_release_with_odd_names() {
         assert!(why(offer(&forge)).contains("odd tag"));
     }
     let mut forge = fake(CHIMP);
+    forge.release.tag_name = "v1(none)".into(); // which the website has already
+    assert!(why(offer(&forge)).contains("v1(none) is listed, but GitHub doesn't give its files yet"));
+    let mut forge = fake(CHIMP);
     forge.release.assets.push(asset("x\u{202e}bed.deb"));
     assert!(why(offer(&forge)).contains("is no name for a file"));
 }
