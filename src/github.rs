@@ -317,7 +317,13 @@ impl GitHub {
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(30))
             .https_only(api.starts_with("https://"))
-            .build()?;
+            .build()
+            .map_err(|e| match cause(e) {
+                e if e.to_string().to_lowercase().contains("certificate") => {
+                    e.context("this system has nothing to recognise servers by. Install its package ca-certificates")
+                }
+                e => e,
+            })?;
         let (found, private, tags) = (RefCell::default(), RefCell::default(), RefCell::default());
         Ok(Self {
             runtime,

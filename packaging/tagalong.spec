@@ -11,6 +11,7 @@ URL:            https://github.com/shanefagan/tagalong
 AutoReqProv:    no
 Requires:       /usr/bin/rpm2archive
 Requires:       tar
+Requires:       ca-certificates
 Recommends:     /usr/bin/notify-send
 Recommends:     /usr/bin/secret-tool
 

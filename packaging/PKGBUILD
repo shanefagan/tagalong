@@ -7,7 +7,7 @@ pkgdesc=$about
 url=https://github.com/shanefagan/tagalong
 arch=(x86_64 aarch64)
 license=(MIT)
-depends=(libarchive pacman)
+depends=(ca-certificates libarchive pacman)
 optdepends=('libnotify: say when there are updates'
             'libsecret: keep tokens for private repositories in the keyring'
             'sudo: install packages as a user')

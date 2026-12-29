@@ -2,6 +2,11 @@
 
 What changed for people who use tagalong. The notes of each release are taken from here.
 
+## Not released yet
+
+- The packages for Debian, Fedora, openSUSE and Arch say that they need `ca-certificates`. Without it, tagalong couldn't
+  reach anything, and its words for that were hard to understand.
+
 ## 0.8.0, 2026-12-29
 
 A release with one command, and apps from their maker's website.

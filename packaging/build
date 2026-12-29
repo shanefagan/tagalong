@@ -75,6 +75,7 @@ Version: $version-$release
 Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $(du -sk --exclude=DEBIAN "$deb" | cut -f1)
+Depends: ca-certificates
 Recommends: libnotify-bin, libsecret-tools, sudo
 Section: admin
 Priority: optional
