@@ -41,7 +41,7 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 
 **The rest**
 
-- [ ] A changelog in the repository; until now the notes are only in the tags
+- [x] [A changelog](CHANGELOG.md), from which the notes of a release are made
 - [ ] The stable parts written down, with a test that notices when one changes
 - [x] Man page, and completions for fish, bash and zsh that know what you follow
 - [x] `SECURITY.md`: what counts as a hole, and where to report it
@@ -73,6 +73,13 @@ dependencies, of which none has a known vulnerability.
 
 ## After 1.0
 
+- **First: apps that their maker offers on a website of their own, and not in a repository.** Proton Mail, for example:
+  a list of versions as JSON, and an RPM with a signature inside. That needs three things.
+  - A small file for each app with its address, its key and the names of what it depends on in each distribution. It
+    describes, and nothing in it is run. That is the difference to a PKGBUILD.
+  - The signature inside an RPM, checked with the key you trust. A checksum from the same server isn't enough.
+  - On Arch: an Arch package made from the files of the RPM. Until now tagalong only installs what was made for your
+    distribution, so this has to say clearly what it leaves out, such as scripts.
 - What the source says about an app, such as a Flatpak manifest in the repository, as a hint for its sandbox
 - Sandboxes for services that run in your session
 - Signatures made with SSH, minisign or cosign, if projects that matter use nothing else

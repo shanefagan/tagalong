@@ -27,7 +27,7 @@ trap 'rm -rf "$work"' EXIT
 tree=$work/tree
 install -Dm755 "target/$target/release/tagalong" "$tree/usr/bin/tagalong"
 install -Dm644 -t "$tree/usr/lib/systemd/user" packaging/tagalong.service packaging/tagalong.timer
-install -Dm644 -t "$tree/usr/share/doc/tagalong" README.md
+install -Dm644 -t "$tree/usr/share/doc/tagalong" README.md CHANGELOG.md
 install -Dm644 -t "$tree/usr/share/licenses/tagalong" LICENSE
 packaging/licenses "$target" "$tree/usr/share/licenses/tagalong"
 [[ $("$tree/usr/bin/tagalong" --version) == "tagalong $version" ]]

@@ -1,0 +1,85 @@
+# Changelog
+
+What changed for people who use tagalong. The notes of each release are taken from here.
+
+## 0.6.0, 2026-12-29
+
+Tab completes what you follow, and a man page.
+
+- Press Tab in fish, bash or zsh: it completes commands, options and what you follow, so `tagalong update bl` becomes
+  `blocker`. The packages bring this along. If you built tagalong yourself: `tagalong completions fish`.
+- `man tagalong` has every command, the exit statuses, the files and some examples.
+- `tagalong sign` says what to do if the tag isn't on GitHub yet.
+- The packages name the licences of the libraries that are part of the program.
+- Newer versions of the libraries that check signatures, and a check for known vulnerabilities once a week.
+
+## 0.5.0, 2026-12-26
+
+Use something before it is released.
+
+- `tagalong try owner/name` installs what GitHub's workflows built from the newest signed commit. `--wait` waits for
+  them, for your own project right after a push. `--branch` takes another branch.
+- The next release takes its place, even with the same version. `--back` goes back to the last release right away.
+- GitHub gives these files only to somebody who is signed in, also for a public repository: `gh auth login`, or
+  `tagalong login`. If you have a token for private repositories, `try` needs a new one that may read Actions.
+- What a repository needs for this is in [docs/your-repository.md](docs/your-repository.md).
+
+## 0.4.0, 2026-12-26
+
+The newest version, and not simply the last release.
+
+- For projects that look after several versions at a time: tagalong compares the versions of the last releases.
+  Before, it took what GitHub or GitLab call the latest, which is often a patch for an old version. Then you got the
+  old one, or didn't hear about a new one.
+- `tagalong add ADDRESS --series 1.9` stays with a version that still gets updates.
+- Alphas, betas and release candidates are left out, even where a project calls one its latest release, unless you
+  have one already.
+
+## 0.3.0, 2026-12-26
+
+Keys that are revoked, a signature on every package, and a guide for maintainers.
+
+- A key that its maintainer revoked doesn't count any more. `check` and every `update` look for a newer copy of it, in
+  the maintainer's account and on keys.openpgp.org. You are told if somebody else may have it. **Before, tagalong went
+  on trusting such a key: please update.**
+- A key that lasts longer or has new subkeys goes on without a word, and one that is gone from the account is asked
+  about.
+- `tagalong sign`, for your own project: signs each file of a release after checking that it was built from your
+  signed tag, and publishes it.
+- [docs/your-repository.md](docs/your-repository.md) says exactly what tagalong expects of a repository, for people
+  and for coding agents.
+- From a review: signatures with SHA-1 are refused, names from others can't change what the terminal shows, a service
+  can't hide that it runs as root, and more places where files act by themselves are named. [SECURITY.md](SECURITY.md)
+  says what counts as a hole.
+- `update --wait` sees a new release within seconds.
+- openSUSE: a package that was installed isn't called a failure any more when zypper has a remark.
+
+## 0.2.0, 2026-12-26
+
+GitLab and Codeberg, a wait for your own releases, and sandboxes from Blocker.
+
+- Repositories are named by their address, wherever they are: `tagalong add https://gitlab.com/group/project`. What
+  you follow already stays. For that, the end of the address is enough, as in `tagalong update owner/name`.
+- GitLab, Codeberg and other Forgejo servers: the maintainer has to sign the packages or their checksums, since these
+  servers don't say anything signed about them. `--key` also takes a file with the maintainer's key.
+- For your own projects: `tagalong update you/project --wait` waits for the release of the tag you just pushed, says
+  what runs, and stops with a link if a workflow fails.
+- `tagalong skill` prints instructions for coding agents: how to set up a project, release it and install the result.
+  They leave keys, passwords and unsigned packages to you.
+- `look`, `check` and `list` have `--json`.
+- With Blocker 0.43 or newer, tagalong shows the sandbox it has for a new app. A package that changes what Blocker
+  allows is pointed out.
+- A list cut short, as in `tagalong list | head`, isn't a crash any more.
+
+## 0.1.0, 2026-12-25
+
+The first release. tagalong follows GitHub repositories that you choose, checks who made their packages, and hands
+them to pacman, apt, dnf or zypper.
+
+- A package needs proof: the maintainer's OpenPGP key signed the file, its checksum, the commit it was built from, or
+  the tag it was released under. You are asked about a key once for each maintainer.
+- Before anything is installed you see what it brings that runs as root or starts by itself. An update shows what is
+  new, and asks if that includes something with root's rights.
+- Private repositories work with a token that can only read, kept in your keyring.
+- `tagalong look` shows all of that without installing anything.
+- A check once a day, with a notification: `systemctl --user enable --now tagalong.timer`

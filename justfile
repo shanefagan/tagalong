@@ -23,8 +23,13 @@ packages:
 try image:
     docker run --rm -e GITHUB_TOKEN -v "$PWD:/src:ro" {{ image }} bash /src/packaging/try
 
-# Whether a tag is for the version in Cargo.toml
+# The notes for a tag, from CHANGELOG.md: just notes v0.6.0 > .git/TAG_NOTES; git tag -s -F .git/TAG_NOTES v0.6.0
+notes tag:
+    @packaging/notes {{ tag }}
+
+# Whether a tag is for the version in Cargo.toml, and CHANGELOG.md says what is new
 check-tag tag:
+    packaging/notes {{ tag }} > /dev/null
     test "{{ tag }}" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 
 # The last step of a release, after its tag was pushed: sign what the workflow built, and publish it
