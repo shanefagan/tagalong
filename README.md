@@ -29,14 +29,15 @@ You are asked once for each maintainer: the next repository of theirs that is si
 | `tagalong completions fish` | what a shell needs for Tab, also for `bash` and `zsh`. The packages bring it, and `man tagalong` |
 | `tagalong list` | what you follow, and whose key you trust for it |
 | `tagalong remove owner/name` | stop following it; the package stays |
-| `tagalong login https://github.com/owner` | keep a token that reads their private repositories (`logout` forgets it) |
+| `tagalong login https://github.com/owner` | keep a token that reads their private repositories, on GitLab and Codeberg too (`logout` forgets it) |
 | `tagalong sign ADDRESS v1.2.3` | for your own project: sign what a workflow built, and publish it, see [below](#for-maintainers) |
 | `tagalong skill` | print a skill for AI coding agents, see [below](#your-own-projects) |
 
 The address is the one in your browser, such as `https://github.com/owner/name` or `https://gitlab.com/group/project`.
 For what you follow already, its end is enough: `tagalong update owner/name`.
 
-`look`, `check` and `list` have `--json` for programs. It installs nothing itself: your package manager does, asks as
+`look`, `check` and `list` have `--json` for programs, and [what stays the same](docs/stable.md) says what those can
+rely on. It installs nothing itself: your package manager does, asks as
 usual, and knows the package afterwards.
 
 ## Install
@@ -68,6 +69,12 @@ isn't finished yet.
 
 To stay with an older version that still gets updates, say so: `tagalong add ADDRESS --series 1.9` takes 1.9.6 when it
 comes, but not 2.2. Add it again without `--series` to move on.
+
+### When there won't be any more updates
+
+A project that ended looks just like one that has nothing new. So once a week, tagalong asks whether the maintainer
+archived the repository, and whether the series you stay with had no release for half a year while newer versions came
+out. `check`, `update` and `list` say so, and the daily check shows one notification. What you do about it is up to you.
 
 ## What is checked
 
@@ -107,8 +114,9 @@ them out.
 - **Revoked**, because somebody else may have it: you get a notification, and nothing with that key is installed any
   more. What you installed lately may not be the maintainer's either, so ask them. Your tagalong keeps this in mind,
   even if whoever has the key takes the revocation off the servers again.
-- **Replaced** by a new key: what the old one signed before still counts. For the next release, you compare the new key
-  and add the repository again.
+- **Replaced** by a new key: what the old one signed before still counts. If the old key signed the new one, `update`
+  shows you both and asks once. Otherwise anybody could have made the new one, so you compare it with the maintainer's
+  website, and add the repository again.
 - **Gone** from the account without a word: you are asked before the next update.
 
 ## What a package brings
@@ -190,7 +198,6 @@ Forgejo server.
 GitLab and Forgejo don't sign anything about the files in a release. So there the maintainer has to: a signature on
 the package, or on the list of checksums (`SHA256SUMS`, `release.sha256` …). The key comes from the maintainer's
 account. Groups have none, and some publish their key on their website instead; download it, and use `--key FILE`.
-Private projects aren't supported there yet.
 
 ## Private repositories
 
@@ -205,10 +212,13 @@ The token (it isn't shown when you paste it):
 ```
 
 After that `add`, `check` and `update` work as with public ones, and with the same checks. The token goes into your
-keyring (or on a system without one into a file only you can read), to GitHub's API, and nowhere else. For public
-repositories only `tagalong try` uses it. A token of this kind is for one owner; do the same for the next one. When it
+keyring (or on a system without one into a file only you can read), to the server it is from, and nowhere else. For
+public repositories only `tagalong try` uses it. A token is kept for one owner; do the same for the next one. When it
 ends, the daily check tells you. If you are only a collaborator in somebody's repository, GitHub doesn't offer this
 kind; one of the old kind works too, but may do more than read.
+
+It is the same with `tagalong login https://gitlab.com/group`, Codeberg, and your own GitLab or Forgejo server. It says
+which rights the token needs there, which are only ever for reading.
 
 In a script or on a server, `tagalong login https://github.com/owner < file` does it without questions, or set
 `GITHUB_TOKEN`, which is then used for everything.

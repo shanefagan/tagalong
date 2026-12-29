@@ -49,6 +49,42 @@ done
 home=start day=20260901T120000
 sign after-that.sig "$me"
 
+# The maintainer takes a new key, and signs it with the old one: `next`. Others that look like it: one that nobody
+# signed, one of a friend that is signed as well, one signed after the old key was given up, and one that was signed,
+# but not any more.
+fresh() { g --quick-generate-key "$1" ed25519 sign,cert never; g --with-colons --list-keys "$1" | awk -F: '/^fpr/ { print $10; exit }'; }
+new() { copy "$1"; next=$(fresh "$2"); }
+vouch() { g --local-user "$me" --quick-sign-key "$next"; }
+export_next() { g --armor --export-options export-clean=no --export "$next" > "$1"; }
+home=start day=20260715T120000
+new next 'A maintainer (new) <Maintainer@example.org>'
+vouch
+export_next next.asc
+echo "$next" > next-fingerprint
+day=20260901T120000
+sign by-next.sig "$next"
+home=start day=20260715T120000
+new impostor 'A maintainer (really) <maintainer@example.org>'
+export_next impostor.asc
+home=start
+new acquaintance 'A friend <friend@example.org>'
+vouch
+export_next acquaintance.asc
+home=start day=20260901T120000
+new late 'A maintainer (late) <maintainer@example.org>'
+vouch
+export_next late.asc
+home=start day=20260715T120000
+new unsure 'A maintainer (unsure) <maintainer@example.org>'
+vouch
+export_next sure.asc
+day=20260716T120000
+batch=(--no-tty)
+g --command-fd 0 --edit-key "$next" >/dev/null 2>&1 <<< $'revsig\nn\ny\ny\n0\n\ny\nsave'
+batch=(--batch)
+export_next unsure.asc
+home=start
+
 # Somebody else signs the key, and signs a file with a hash that is broken
 copy friend; day=20260301T120000
 g --quick-generate-key 'A friend <friend@example.org>' rsa2048 sign,cert never

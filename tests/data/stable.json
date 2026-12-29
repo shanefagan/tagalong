@@ -1,0 +1,135 @@
+{
+  "check --json": {
+    "failed[].repo": "string",
+    "failed[].why": "string",
+    "over[].last": "string",
+    "over[].newest": "string",
+    "over[].repo": "string",
+    "over[].series": "string",
+    "over[].since": "string",
+    "over[].what": "string",
+    "revoked[].day": "string",
+    "revoked[].key": "string",
+    "revoked[].repos[]": "string",
+    "revoked[].why": "string",
+    "updates[].installed": "string",
+    "updates[].newest": "string",
+    "updates[].repo": "string",
+    "updates[].trying": "string"
+  },
+  "commands": {
+    "add": [
+      "--allow-unsigned",
+      "--key=",
+      "--no-install",
+      "--package=",
+      "--series=",
+      "--signer=",
+      "<repo>"
+    ],
+    "check": [
+      "--json",
+      "--notify"
+    ],
+    "completions": [
+      "<shell>"
+    ],
+    "list": [
+      "--json"
+    ],
+    "login": [
+      "<owner>"
+    ],
+    "logout": [
+      "<owner>"
+    ],
+    "look": [
+      "--json",
+      "--package=",
+      "<repo>"
+    ],
+    "remove": [
+      "<repo>"
+    ],
+    "sign": [
+      "--yes",
+      "<repo>",
+      "<tag>"
+    ],
+    "skill": [],
+    "try": [
+      "--back",
+      "--branch=",
+      "--dry-run",
+      "--wait=",
+      "<repo>"
+    ],
+    "update": [
+      "--dry-run",
+      "--wait=",
+      "<repo>"
+    ]
+  },
+  "exit statuses": {
+    "done": 0,
+    "failed": 1,
+    "updates": 10,
+    "wrong use": 2
+  },
+  "list --json": {
+    "[].key": "string",
+    "[].packages[].installed": "string",
+    "[].packages[].name": "string",
+    "[].private": "bool",
+    "[].proof": "string",
+    "[].repo": "string",
+    "[].revoked": "string",
+    "[].series": "string",
+    "[].signed_by": "string",
+    "[].trying": "string"
+  },
+  "look --json": {
+    "archived": "bool",
+    "packages[].apps[]": "string",
+    "packages[].as_root[]": "string",
+    "packages[].commands[]": "string",
+    "packages[].in_your_session[]": "string",
+    "packages[].name": "string",
+    "packages[].proof": "string",
+    "packages[].script": "string",
+    "packages[].sha256": "string",
+    "packages[].version": "string",
+    "passed_over": "string",
+    "repo": "string",
+    "signer": "null",
+    "signer.fingerprint": "string",
+    "signer.name": "string",
+    "tag": "string",
+    "why_unsigned": "string"
+  },
+  "repos.toml": {
+    "repo[].account": "string",
+    "repo[].id": "number",
+    "repo[].key": "string",
+    "repo[].packages[]": "string",
+    "repo[].private": "bool",
+    "repo[].proof": "string",
+    "repo[].repo": "string",
+    "repo[].series": "string",
+    "repo[].signed-by": "string",
+    "repo[].trying.after": "string",
+    "repo[].trying.branch": "string",
+    "repo[].trying.commit": "string",
+    "repo[].trying.version": "string"
+  },
+  "values of over[].what": [
+    "archived",
+    "series"
+  ],
+  "values of proof": [
+    "checksum",
+    "release",
+    "build",
+    "signed"
+  ]
+}

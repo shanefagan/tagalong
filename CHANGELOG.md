@@ -2,6 +2,26 @@
 
 What changed for people who use tagalong. The notes of each release are taken from here.
 
+## 0.7.0, 2026-12-29
+
+New keys, private projects on GitLab and Codeberg, and a word when something is over.
+
+- A maintainer with a new key: if the old key signed the new one, `update` shows both and asks once. Before, you had to
+  add the repository again. [How maintainers do that](docs/your-repository.md#a-new-key).
+- `tagalong login https://gitlab.com/group` for private projects on GitLab, Codeberg and other Forgejo servers. The
+  token only needs to read, and goes to that server only.
+- `check`, `update` and `list` say when a maintainer archived a project, or when the series you stay with had no release
+  for half a year while newer versions came out. The daily check shows that once.
+- If a repository on GitLab or Codeberg was deleted or made private, `check` says so. It said that all was up to date.
+- What an update proves is asked of the next one. If a project began to sign its files after you added it, a release
+  without that was still accepted, as long as it proved as much as the first one.
+- An account on GitLab with several keys: only the first one was looked at.
+- A refused release says what is wrong with its signature: by another key, for a file that was changed, or a list that
+  doesn't name the package. It said that nobody signed it. Errors from the network are shorter.
+- **Changed:** `check --json` is an object now, with `updates`, `failed`, `revoked` and `over`. It was a list of the
+  updates, and said nothing about what went wrong. `why_unsigned` in `look --json` is `null` for a signed release.
+- [What stays the same](docs/stable.md) from 1.0 on is written down, and a test holds tagalong to it.
+
 ## 0.6.0, 2026-12-29
 
 Tab completes what you follow, and a man page.

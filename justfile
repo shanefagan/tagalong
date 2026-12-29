@@ -11,6 +11,10 @@ check:
 deny:
     cargo deny --locked check
 
+# Write down new options and fields, which then stay as they are (docs/stable.md). It refuses if one is gone
+record:
+    TAGALONG_RECORD=1 cargo test --locked stable
+
 # Build it and put it into ~/.cargo/bin
 install:
     cargo install --path . --locked

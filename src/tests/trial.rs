@@ -60,7 +60,8 @@ fn trial(forge: &Fake, have: &'static str) -> Result<Option<Vec<Checked>>> {
     let mut store = Store::at(dir.path().join("config")).unwrap();
     store.put(f.clone(), Some(KEYS)).unwrap();
     let system = arch([("chimp", have)]);
-    let session = Session { desk: desk(forge, &system, dir.path()), store };
+    let session =
+        Session { desk: desk(forge, &system, dir.path()), store, notes: Notes::at(dir.path().join("over.json")) };
     let found = session.trial(&f, None, None, true)?;
     Ok(found.map(|(newest, packages)| {
         assert_eq!((newest.branch.as_str(), newest.passed_over, newest.commit.short()), ("main", 1, "5402c24"));
@@ -313,7 +314,8 @@ fn only_what_has_a_key_and_isnt_there_yet_is_tried() {
         change(&mut f);
         let mut store = Store::at(dir.path().join("config")).unwrap();
         store.put(f, Some(KEYS)).unwrap();
-        let mut session = Session { desk: desk(&forge, &system, dir.path()), store };
+        let mut session =
+            Session { desk: desk(&forge, &system, dir.path()), store, notes: Notes::at(dir.path().join("over.json")) };
         let tried = session.try_out("chimp", None, Some(Duration::from_secs(60)), true);
         (tried, session.back("chimp", true))
     };

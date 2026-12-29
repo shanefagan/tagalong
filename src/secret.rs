@@ -9,8 +9,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, ensure};
 
 use crate::follow::repo_name;
-use crate::forges;
-use crate::github::GitHub;
+use crate::forges::{self, Forges, Kind};
 use crate::store::config_dir;
 
 pub struct Secrets {
@@ -43,7 +42,8 @@ impl Secrets {
     }
 
     fn file(&self, owner: &str) -> PathBuf {
-        self.dir.join(owner.to_lowercase())
+        // on another server than GitHub, it is that and a name: gitlab.com/jo
+        self.dir.join(owner.to_lowercase().replace(['/', ':'], "_"))
     }
 
     pub fn find(&self, owner: &str) -> Option<String> {
@@ -88,13 +88,32 @@ impl Secrets {
     }
 }
 
-/// Where to make a token that can do only what is needed. GitHub fills in its form from the address.
-pub fn form(owner: &str) -> String {
-    let name: String = format!("tagalong-{owner}").chars().take(40).collect();
-    format!(
-        "https://github.com/settings/personal-access-tokens/new?name={name}&description=Reads+releases+for+tagalong\
-         &target_name={owner}&expires_in=365&contents=read&attestations=read&actions=read"
-    )
+/// What to do to get a token that can do only what is needed. GitHub and GitLab fill in their form from the address.
+pub fn how(kind: Kind, host: &str, owner: &str) -> String {
+    match kind {
+        Kind::GitHub => {
+            let name: String = format!("tagalong-{owner}").chars().take(40).collect();
+            format!(
+                "To read {owner}'s private repositories, GitHub wants a token. Make one here:\n\n  \
+                 https://github.com/settings/personal-access-tokens/new?name={name}&description=Reads+releases+for+\
+                 tagalong&target_name={owner}&expires_in=365&contents=read&attestations=read&actions=read\n\n\
+                 The form is filled in, so that it can only read. Choose the repositories under \"Repository access\"."
+            )
+        }
+        Kind::GitLab => format!(
+            "To read {owner}'s private projects, {host} wants a token. Make one here:\n\n  \
+             https://{host}/-/user_settings/personal_access_tokens?name=tagalong&description=Reads+releases&\
+             scopes=read_api\n\n\
+             The form is filled in, so that it can only read, but it can read everything that you can. If a project\n\
+             is yours, one from its own settings (Access tokens, with read_api, as a Reporter) reads only that."
+        ),
+        Kind::Forgejo => format!(
+            "To read {owner}'s private repositories, {host} wants a token. Make one here:\n\n  \
+             https://{host}/user/settings/applications\n\n\
+             Under its permissions, choose \"Read\" for \"repository\" and nothing else. Newer servers let you choose\n\
+             the repositories, too."
+        ),
+    }
 }
 
 pub fn tidy(text: &str) -> Result<&str> {
@@ -102,56 +121,62 @@ pub fn tidy(text: &str) -> Result<&str> {
     ensure!(!token.is_empty(), "no token was given");
     ensure!(
         token.len() < 1000 && token.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)),
-        "that isn't a token from GitHub; one looks like github_pat_…"
+        "that isn't a token; one looks like github_pat_…, glpat-… or 40 digits and letters"
     );
     Ok(token)
 }
 
-/// The owner in `https://github.com/owner`, or in the address of a repository.
-fn owner_name(text: &str) -> Result<String> {
+/// The server, and the owner there, in `https://github.com/owner` or in the address of a repository.
+pub fn owner_name(text: &str) -> Result<(String, String)> {
     ensure!(text.contains('.'), "say where that is, with an address: https://github.com/{text}");
     let name = repo_name(text).or_else(|_| repo_name(&format!("{}/x", text.trim_end_matches('/'))))?;
     let (host, path) = forges::split(&name);
-    ensure!(host == forges::GITHUB, "private repositories are only supported on GitHub for now");
-    Ok(path.split('/').next().unwrap_or_default().to_string())
+    Ok((host.into(), path.split('/').next().unwrap_or_default().into()))
 }
 
-pub fn login(github: &GitHub, owner: &str) -> Result<u8> {
-    let owner = owner_name(owner)?;
+/// What a token is kept under.
+fn key(host: &str, owner: &str) -> String {
+    if host == forges::GITHUB { owner.into() } else { format!("{host}/{owner}") }
+}
+
+pub fn login(forges: &Forges, owner: &str) -> Result<u8> {
+    let (host, owner) = owner_name(owner)?;
+    let kind = forges.kind(&host)?;
     let mut text = String::new();
     if std::io::stdin().is_terminal() {
-        println!("To read {owner}'s private repositories, GitHub wants a token. Make one here:\n");
-        println!("  {}\n", form(&owner));
-        println!(
-            "The form is filled in, so that it can only read. Choose the repositories under \"Repository access\"."
-        );
+        println!("{}", how(kind, &host, &owner));
         text = rpassword::prompt_password("The token (it isn't shown when you paste it): ")?;
     } else {
         std::io::stdin().read_line(&mut text)?;
     }
     let token = tidy(&text)?;
-    let about = github.whose(token)?;
-    print!("GitHub knows it as a token of {}", about.login);
-    println!("{}", about.ends.map(|day| format!(", until {day}.")).unwrap_or_else(|| ". It has no end.".into()));
-    if let Some(scopes) = about.scopes {
-        println!(
-            "⚠ It is one of the old kind, which may do more than read ({scopes}). One made with the form is safer."
-        );
+    let about = if kind == Kind::GitHub { forges.github.whose(token)? } else { forges.whose(&host, token)? };
+    let server = if kind == Kind::GitHub { "GitHub" } else { &host };
+    match about.login.as_str() {
+        "" => print!("{server} accepts it"), // it may not say whose it is
+        login => print!("{server} knows it as a token of {login}"),
     }
-    match Secrets::at(config_dir()?, true).keep(&owner, token)? {
+    match about.ends {
+        Some(day) => println!(", until {day}."),
+        None if kind == Kind::Forgejo => println!("."), // which doesn't have that
+        None => println!(". It has no end."),
+    }
+    if let Some(scopes) = about.scopes {
+        println!("⚠ It may do more than read ({scopes}). One made with that form is safer.");
+    }
+    match Secrets::at(config_dir()?, true).keep(&key(&host, &owner), token)? {
         Kept::Keyring => println!("It is in your keyring now."),
         Kept::File(path) => {
             println!("There is no keyring here that takes it, so it is in a file only you can read: {}", path.display())
         }
     }
-    println!("Go on with: tagalong add https://github.com/{owner}/…");
+    println!("Go on with: tagalong add https://{host}/{owner}/…");
     Ok(0)
 }
 
 pub fn logout(owner: &str) -> Result<u8> {
-    let owner = owner_name(owner)?;
-    ensure!(Secrets::at(config_dir()?, true).forget(&owner)?, "there is no token for {owner}");
-    println!("The token for {owner} is gone from here. To end it for good, delete it on GitHub:");
-    println!("  https://github.com/settings/personal-access-tokens");
+    let (host, owner) = owner_name(owner)?;
+    ensure!(Secrets::at(config_dir()?, true).forget(&key(&host, &owner))?, "there is no token for {owner} on {host}");
+    println!("The token for {owner} is gone from here. To end it for good, delete it on {host}, in your settings.");
     Ok(0)
 }

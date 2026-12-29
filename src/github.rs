@@ -17,7 +17,7 @@ pub struct Owner {
     pub login: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Repo {
     pub id: u64,
     pub full_name: String,
@@ -26,6 +26,9 @@ pub struct Repo {
     pub private: bool,
     #[serde(default)]
     pub default_branch: String,
+    /// Its maintainer closed it: nothing in it can change any more.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,6 +59,17 @@ pub struct Release {
     pub prerelease: bool,
     #[serde(default)]
     pub draft: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+impl Release {
+    /// The day on which it came out: `2027-01-10`.
+    pub fn day(&self) -> Option<String> {
+        let day = self.published_at.as_deref()?.get(..10)?;
+        let fine = day.split('-').map(str::len).eq([4, 2, 2]) && day.chars().all(|c| c.is_ascii_digit() || c == '-');
+        fine.then(|| day.to_string())
+    }
 }
 
 /// An annotated tag: the text that was signed, and the signature.
@@ -172,6 +186,23 @@ pub trait Forge {
     }
 }
 
+/// What went wrong on the way to a server, in a few words. The library names each of its layers.
+pub fn cause(e: reqwest::Error) -> anyhow::Error {
+    if e.is_timeout() {
+        return anyhow::anyhow!("it doesn't answer");
+    }
+    if let Some(status) = e.status() {
+        return anyhow::anyhow!("the server answered {}", status.as_u16());
+    }
+    let mut last: &dyn std::error::Error = &e;
+    while let Some(next) = last.source() {
+        last = next;
+    }
+    let text = last.to_string();
+    let text = text.split(" (os error").next().unwrap_or_default();
+    anyhow::anyhow!("{}", text.trim_start_matches("failed to lookup address information: "))
+}
+
 /// Where a server doesn't say how large a file is.
 pub const LARGEST: u64 = 4 << 30;
 
@@ -180,7 +211,7 @@ const MOST: usize = 32 << 20;
 
 pub async fn body(mut answer: reqwest::Response) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    while let Some(part) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
+    while let Some(part) = answer.chunk().await.map_err(cause)? {
         ensure!(out.len() + part.len() <= MOST, "the answer doesn't end");
         out.extend_from_slice(&part);
     }
@@ -197,7 +228,7 @@ pub async fn json<T: DeserializeOwned>(answer: reqwest::Response) -> Result<T> {
 
 /// GitHub wants to know who asks, and there is no token, or not any more. Only you can do something about it.
 #[derive(Debug)]
-pub struct SignIn(String);
+pub struct SignIn(pub String);
 
 impl std::fmt::Display for SignIn {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -219,7 +250,8 @@ impl std::fmt::Display for NoTag {
 
 impl std::error::Error for NoTag {}
 
-type Find = Box<dyn Fn(&str) -> Option<String>>;
+/// Finds the token for an owner.
+pub type Find = Box<dyn Fn(&str) -> Option<String>>;
 
 /// When a release was asked for, and whether it was there.
 type Asked = (Instant, Option<Release>);
@@ -329,7 +361,7 @@ impl GitHub {
         let owner = owner(repo);
         let why = || {
             SignIn(format!(
-                "{repo} is private, and there is no token for {owner}. Sign in: tagalong login https://github.com/{owner}"
+                "it is private, and you have no token for github.com/{owner}. Sign in: tagalong login https://github.com/{owner}"
             ))
         };
         Ok(Some(self.owners(repo).ok_or_else(why)?))
@@ -367,7 +399,7 @@ impl GitHub {
     pub fn whose(&self, token: &str) -> Result<Token> {
         self.block_on(async {
             let ask = self.client.get(format!("{}/user", self.api)).bearer_auth(token);
-            let answer = ask.send().await.map_err(reqwest::Error::without_url).context("GitHub can't be reached")?;
+            let answer = ask.send().await.map_err(cause).context("GitHub can't be reached")?;
             match answer.status().as_u16() {
                 200 => {}
                 401 => bail!("GitHub doesn't know this token, or it has ended"),
@@ -397,7 +429,7 @@ impl GitHub {
             if let Some(token) = &token {
                 ask = ask.bearer_auth(token);
             }
-            let answer = ask.send().await.map_err(reqwest::Error::without_url).context("GitHub can't be reached")?;
+            let answer = ask.send().await.map_err(cause).context("GitHub can't be reached")?;
             let status = answer.status().as_u16();
             let number = |key: &str| answer.headers().get(key)?.to_str().ok()?.parse::<u64>().ok();
             let (left, again) = (number("x-ratelimit-remaining"), number("x-ratelimit-reset"));
@@ -419,9 +451,9 @@ impl GitHub {
     pub fn receive(&self, ask: reqwest::RequestBuilder, asset: &Asset, to: &mut dyn Write) -> Result<String> {
         self.block_on(async {
             let answer = ask.send().await.and_then(reqwest::Response::error_for_status);
-            let mut answer = answer.map_err(reqwest::Error::without_url)?;
+            let mut answer = answer.map_err(cause)?;
             let (mut hash, mut size) = (Sha256::new(), 0);
-            while let Some(part) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
+            while let Some(part) = answer.chunk().await.map_err(cause)? {
                 size += part.len() as u64;
                 if size > asset.size.unwrap_or(LARGEST) {
                     bail!("{} is larger than it should be", asset.name);
@@ -532,7 +564,7 @@ fn state(runs: &[&Run], what: &str) -> Building {
     }
 }
 
-fn seconds() -> u64 {
+pub fn seconds() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -610,7 +642,7 @@ impl Forge for GitHub {
             if !self.seen.borrow_mut().insert(repo.to_string()) {
                 page = format!("{page}?look={}", self.another()); // somebody is waiting for the next one
             }
-            let answer = self.client.head(page).send().await.context("GitHub can't be reached")?;
+            let answer = self.client.head(page).send().await.map_err(cause).context("GitHub can't be reached")?;
             anyhow::Ok((answer.status().as_u16(), answer.url().to_string()))
         })?;
         match status {
@@ -644,7 +676,7 @@ impl Forge for GitHub {
             if !self.seen.borrow_mut().insert(page.clone()) {
                 page = format!("{page}?look={}", self.another());
             }
-            let answer = self.client.get(page).send().await.context("GitHub can't be reached")?;
+            let answer = self.client.get(page).send().await.map_err(cause).context("GitHub can't be reached")?;
             match answer.status().as_u16() {
                 200 => Ok(tags_in(&text(answer).await?)),
                 404 => Ok(Vec::new()),

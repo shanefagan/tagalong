@@ -13,14 +13,18 @@ use serde_json::Value;
 use crate::brings::{Brings, Contents};
 use crate::commands::Session;
 use crate::follow::{Ask, Checked, Desk, repo_name};
+use crate::forges::Kind;
 use crate::github::{Asset, Building, Built, Commit, Forge, GitHub, NoTag, Release, Repo, SignIn, Tag, TagRef};
-use crate::keys::{is_in, key_in, renewed, revoked, tidy_fingerprint, who_signed_file};
+use crate::keys::{is_in, key_in, renewed, revoked, successors, tidy_fingerprint, who_signed_file};
+use crate::over::Notes;
 use crate::package::{Family, Meta, System, copy_checked, tag_version, upstream};
 use crate::proof::{Level, TagCheck, Trust, check_tag};
-use crate::secret::{Kept, Secrets};
+use crate::secret::{Kept, Secrets, how, owner_name};
 use crate::store::{Followed, Store};
 
+mod over;
 mod shell;
+mod stable;
 mod trial;
 
 const KEY: &str = "351BB1F42821DB17E8150A8F4E29164D00A85202";
@@ -297,7 +301,7 @@ fn a_tag_signed_by_nobody_or_somebody_else() {
     let real = forge.tag.clone();
     forge.tag = TagRef::Light;
     let err = why(update(&forge, &f, "0.10.0-1"));
-    assert!(err.contains("only a name for a commit") && err.contains("the releases before were signed"), "{err}");
+    assert!(err.contains("only a name for a commit") && err.contains("The releases before were signed"), "{err}");
 
     forge.tag = real;
     let TagRef::Annotated(t) = &forge.tag else { panic!() };
@@ -371,11 +375,28 @@ fn less_proof_than_before() {
 }
 
 #[test]
+fn what_an_update_proves_is_asked_of_the_next_one() {
+    use Level::*;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("x");
+    let mut store = Store::at(config.clone()).unwrap();
+    let f = followed(&fake(CHIMP), Release);
+    store.put(f.clone(), None).unwrap();
+    store.put(Followed { repo: "github.com/x/free".into(), key: None, proof: Checksum, ..f.clone() }, None).unwrap();
+    for (level, then) in [(Release, Release), (Build, Build), (Signed, Signed), (Build, Build), (Release, Build)] {
+        store.proved(&f.repo, level).unwrap();
+        assert_eq!(Store::at(config.clone()).unwrap().get(&f.repo).unwrap().proof, then);
+    }
+    store.proved("github.com/x/free", Signed).unwrap();
+    assert_eq!(store.get("github.com/x/free").unwrap().proof, Checksum, "you follow that one without a key");
+}
+
+#[test]
 fn a_repository_that_took_the_name() {
     let mut forge = fake(CHIMP);
     let f = followed(&forge, Level::Release);
     forge.repo.id += 1;
-    assert!(why(update(&forge, &f, "0.10.0-1")).contains("another repository now"));
+    assert!(why(update(&forge, &f, "0.10.0-1")).contains("another repository has this address now"));
 }
 
 #[test]
@@ -959,7 +980,7 @@ fn a_token_is_used_for_its_owners_private_repositories_only() {
     net.heard();
     github.private("other/secret");
     let e = github.latest_tag("other/secret").unwrap_err();
-    assert!(e.downcast_ref::<SignIn>().is_some() && e.to_string().contains("there is no token for other"));
+    assert!(e.downcast_ref::<SignIn>().is_some() && e.to_string().contains("you have no token for github.com/other"));
     assert!(net.heard().is_empty());
 }
 
@@ -1065,9 +1086,28 @@ fn what_a_token_looks_like() {
     assert_eq!(crate::secret::tidy(" github_pat_11AB_x\n").unwrap(), "github_pat_11AB_x");
     assert!(crate::secret::tidy("\n").is_err());
     assert!(crate::secret::tidy("two words").is_err());
-    let form = crate::secret::form("an-owner-with-a-name-as-long-as-possible");
+    let form = how(Kind::GitHub, "github.com", "an-owner-with-a-name-as-long-as-possible");
     assert!(form.contains("?name=tagalong-an-owner-with-a-name-as-long-as&"), "at most 40 letters: {form}");
-    assert!(form.ends_with("&contents=read&attestations=read&actions=read"));
+    assert!(form.contains("&contents=read&attestations=read&actions=read\n"));
+    let form = how(Kind::GitLab, "git.example.org", "jo");
+    assert!(form.contains(
+        "\n  https://git.example.org/-/user_settings/personal_access_tokens?name=tagalong&description=Reads+releases\
+         &scopes=read_api\n"
+    ));
+    assert!(how(Kind::Forgejo, "codeberg.org", "jo").contains("\n  https://codeberg.org/user/settings/applications\n"));
+
+    let of = |text: &str| owner_name(text).unwrap();
+    for text in ["https://github.com/jo", "github.com/jo/", "https://github.com/jo/x/releases"] {
+        assert_eq!(of(text), ("github.com".into(), "jo".into()));
+    }
+    assert_eq!(of("https://git.example.org:3000/group/sub/x"), ("git.example.org:3000".into(), "group".into()));
+    assert!(why(owner_name("jo")).contains("say where that is, with an address: https://github.com/jo"));
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::at(dir.path().into(), false);
+    secrets.keep("git.example.org:3000/Group", "x").unwrap();
+    assert_eq!(secrets.find("git.example.org:3000/group").as_deref(), Some("x"));
+    assert_eq!(secrets.find("group"), None);
+    assert!(dir.path().join("tokens/git.example.org_3000_group").exists());
 }
 
 // ---- files that the maintainer's key vouches for itself ----
@@ -1154,7 +1194,7 @@ fn a_file_with_its_own_signature() {
     assert_eq!(update_by_maker(&forge).unwrap().len(), 1);
     forge.sent.insert(format!("text of {name}"), "another package".into());
     assert_eq!(offer(&forge).unwrap().level(), Level::Checksum);
-    assert!(why(update_by_maker(&forge)).contains("the releases before were signed"));
+    assert!(why(update_by_maker(&forge)).contains("The releases before were signed"));
 }
 
 #[test]
@@ -1163,15 +1203,15 @@ fn a_list_whose_signature_doesnt_count() {
         let o = offer(forge).unwrap();
         assert!(o.signer.is_none() && o.level() == Level::Checksum);
         assert!(o.unsigned.contains(reason), "{reason}: {}", o.unsigned);
-        assert!(why(update_by_maker(forge)).contains("the releases before were signed with 10FD"));
+        assert!(why(update_by_maker(forge)).contains("This one may not be from the maintainer"));
     };
     let changed = LIST.replace("  chimp", " *chimp");
     says(
         &plain_release(&[("SHA256SUMS", &changed), ("SHA256SUMS.asc", LIST_SIGNED)]),
-        "is by 7D913A89F47A6BA647D6562FD9B32DF1A0ED69E7, which isn't in the maintainer's account",
+        "SHA256SUMS.asc is by the right key, but for something else: one of the files was changed",
     );
     let changed = LIST_INSIDE.replace("other.deb", "another.deb");
-    says(&plain_release(&[("SHA256SUMS.asc", &changed)]), "0ED69E7, which isn't in the maintainer's account");
+    says(&plain_release(&[("SHA256SUMS.asc", &changed)]), "SHA256SUMS.asc is by the right key, but for something else");
     says(&plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", "nonsense")]), "SHA256SUMS.asc doesn't count");
     // The maker's key signed this, but as a commit with somebody else's message.
     let (text, signature) =
@@ -1181,7 +1221,7 @@ fn a_list_whose_signature_doesnt_count() {
     // The signed list is about other files.
     let mut forge = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
     forge.release.assets[0].name = "chimp-0.10.3-1-any.pkg.tar.zst".into();
-    says(&forge, "only a name for a commit");
+    says(&forge, "SHA256SUMS is signed, but chimp-0.10.3-1-any.pkg.tar.zst isn't in it");
     // And of course the file has to be the one in the list.
     let mut forge = plain_release(&[("SHA256SUMS", LIST), ("SHA256SUMS.asc", LIST_SIGNED)]);
     forge.release.assets[0].digest = Some(format!("sha256:{}", "1".repeat(64)));
@@ -1197,7 +1237,7 @@ fn only_the_key_you_trust_counts_for_a_list() {
     assert_eq!(with_key(&forge, MAKER).level(), Level::Signed);
     let other = with_key(&forge, KEY);
     assert!(
-        other.signer.is_none() && other.unsigned.contains("SHA256SUMS.asc is by another key (10FD"),
+        other.signer.is_none() && other.unsigned.contains("SHA256SUMS.asc is signed with another key, 10FD"),
         "{}",
         other.unsigned
     );
@@ -1258,7 +1298,8 @@ fn a_key_you_trust_already_needs_nothing_from_github() {
     assert!(store.trusted("github.com/j").is_empty());
     let known = |repo: &str| {
         let store = Store::at(dir.path().into()).unwrap();
-        Session { desk: desk(&forge, &Arch::default(), dir.path()), store }.known_keys(repo)
+        let notes = Notes::at(dir.path().join("over.json"));
+        Session { desk: desk(&forge, &Arch::default(), dir.path()), store, notes }.known_keys(repo)
     };
     assert_eq!(known("github.com/JO/new").iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), [KEY]);
     assert!(known("github.com/else/new").is_empty(), "its key isn't there");
@@ -1331,6 +1372,7 @@ fn elsewhere(gitlab: bool, package: &'static str) -> (Net, crate::forges::Forges
             ("/group.gpg", _) => (200, String::new(), MAKERS_KEY.into()),
             ("/api/v4/version", true) => (401, String::new(), r#"{"message": "401 Unauthorized"}"#.into()),
             ("/api/v1/version", false) => ok(json!({"version": "13.0.1"})),
+            ("/api/graphql", true) => ok(json!({"data": {"project": {"archived": true}}})),
             (_, true) if lab == Some("") => ok(json!({"id": 5, "path_with_namespace": "group/sub/chimp"})),
             (_, true) if lab == Some("/releases?per_page=20") => {
                 // as gitlab-runner has them: the first is the one that came out last
@@ -1371,21 +1413,123 @@ fn a_signed_package_on_another_server() {
         let offered = with(&forges, &Arch::default(), |d| d.offer(&repo, &Ask::default())).unwrap();
         assert_eq!((offered.repo.full_name.as_str(), offered.level()), (repo.as_str(), Level::Signed));
         assert_eq!(offered.repo.owner.login, format!("{host}/group"), "whose keys count is a question for its server");
+        assert_eq!(offered.repo.archived, gitlab, "which GitLab has to be asked for");
         assert_eq!(offered.signer.unwrap().fingerprint, MAKER);
         assert_eq!(offered.packages[0].meta.version, "0.10.2-1");
         assert!(net.heard().iter().all(|line| line.ends_with(" -")), "no token goes there");
 
-        let f = Followed { repo, id: offered.repo.id, ..by_maker(&fake(CHIMP)) };
+        let f = Followed { repo: repo.clone(), id: offered.repo.id, ..by_maker(&fake(CHIMP)) };
         let old = arch([("chimp", "0.10.0-1")]);
         assert_eq!(with(&forges, &old, |d| d.newer(&f)).unwrap().unwrap().0, "0.10.2");
         assert_eq!(with(&forges, &old, |d| d.update(&f, MAKERS_KEY)).unwrap()[0].level, Level::Signed);
         assert!(!net.heard().iter().any(|line| line.contains(".gpg")), "the key you accepted counts");
+
+        // Gone, or private by now: that is not the same as nothing new
+        let gone = Followed { repo: format!("{repo}s"), ..f.clone() };
+        assert!(why(with(&forges, &old, |d| d.newer(&gone))).contains("there is no public project"));
 
         let (_net, forges, host) = elsewhere(gitlab, "another package");
         let repo = format!("{host}/{path}");
         let said = why(with(&forges, &old, |d| d.offer(&repo, &Ask::default())));
         assert!(said.contains("there is no checksum for chimp-0.10.2-1-any.pkg.tar.zst to compare it with"), "{said}");
         assert!(why(with(&forges, &old, |d| d.update(&Followed { repo, ..f }, MAKERS_KEY))).contains("signed"));
+    }
+}
+
+/// A server on which group/chimp is private. One of its files is on the server, and one isn't.
+fn locked(gitlab: bool) -> (Net, crate::forges::Forges, String) {
+    use serde_json::json;
+    let heard = Arc::default();
+    let elsewhere = serve("elsewhere", &heard, |_, _| (200, String::new(), "a file".into())).address;
+    let server = serve("server", &heard, move |path, token| {
+        let ok = |body: Value| (200, String::new(), body.to_string());
+        let deny = |status| (status, String::new(), "{}".into());
+        let here =
+            path.strip_prefix(if gitlab { "/api/v4/projects/group%2Fchimp" } else { "/api/v1/repos/group/chimp" });
+        match (path, token) {
+            ("/api/v4/version", _) if gitlab => (401, String::new(), r#"{"message": "401 Unauthorized"}"#.into()),
+            ("/api/v1/version", _) if !gitlab => ok(json!({"version": "15.0.1"})),
+            ("/api/v4/user", "mine") if gitlab => ok(json!({"username": "jo"})),
+            ("/api/v4/personal_access_tokens/self", "mine") if gitlab => {
+                ok(json!({"scopes": ["read_api", "api", "k8s_proxy"], "expires_at": "2027-12-01"}))
+            }
+            ("/api/v1/user", "mine") => deny(403), // it may only read repositories
+            (_, "ended") => deny(401),
+            (_, "weak") => deny(403),
+            _ if token != "mine" => deny(404),
+            _ if here == Some("") => {
+                ok(json!({"id": 7, "path_with_namespace": "group/chimp", "full_name": "group/chimp",
+                "owner": {"login": "group"}, "private": true, "archived": false}))
+            }
+            _ if here == Some("/uploads/abc/chimp.deb") || path == "/files/chimp.deb" => {
+                (302, format!("location: {elsewhere}/f\r\n"), String::new())
+            }
+            _ => deny(404),
+        }
+    });
+    let host = server.address.trim_start_matches("http://").to_string();
+    let find = |owner: &str| {
+        let name = owner.rsplit_once('/').unwrap().1;
+        ["group", "ended", "weak"].contains(&name).then(|| if name == "group" { "mine" } else { name }.to_string())
+    };
+    let forges = crate::forges::Forges::at(internet(None).1, "http", &host).with_tokens(Box::new(find));
+    (server, forges, host)
+}
+
+#[test]
+fn a_private_project_on_another_server() {
+    for gitlab in [true, false] {
+        let (net, forges, host) = locked(gitlab);
+        let repo = format!("{host}/group/chimp");
+        let found = forges.repo(&repo).unwrap();
+        assert_eq!((found.id, found.full_name.as_str(), found.private), (7, repo.as_str(), true));
+        let heard = net.heard();
+        assert!(heard[heard.len() - 2].ends_with(" -"), "first as a stranger: {heard:?}");
+
+        // Files on this server need the token, and no other server gets it
+        let get = |address: String| {
+            let mut got = Vec::new();
+            let asset = Asset { browser_download_url: address, digest: None, size: None, ..asset("chimp.deb") };
+            let done = forges.download(&repo, &asset, &mut got).map(|_| String::from_utf8(got).unwrap());
+            (done, net.heard())
+        };
+        let uploaded = [
+            format!("http://{host}/-/project/7/uploads/abc/chimp.deb"),
+            format!("http://{host}/Group/chimp/uploads/abc/chimp.deb"),
+        ];
+        for address in uploaded.into_iter().filter(|_| gitlab) {
+            let (got, heard) = get(address);
+            assert_eq!(got.unwrap(), "a file");
+            assert_eq!(heard, ["server /api/v4/projects/group%2Fchimp/uploads/abc/chimp.deb mine", "elsewhere /f -"]);
+        }
+        let (got, heard) = get(format!("http://{host}/files/chimp.deb"));
+        assert_eq!((got.unwrap().as_str(), heard.len()), ("a file", 2));
+        assert!(heard[0].ends_with(" mine") && heard[1] == "elsewhere /f -");
+        let (got, heard) = get(net.address.replace("127.0.0.1", "localhost") + "/files/chimp.deb");
+        assert!(got.is_err() && heard.iter().all(|line| line.ends_with(" -")), "{heard:?}");
+
+        // Without a token, or with one that isn't enough
+        let said = why(forges.repo(&format!("{host}/other/x")));
+        assert!(
+            said.contains(&format!("If it is private, sign in first: tagalong login https://{host}/other")),
+            "{said}"
+        );
+        assert!(why(forges.repo(&format!("{host}/group/x"))).contains("or your token for"));
+        for (owner, says) in [("ended", "doesn't accept your token"), ("weak", "may not read releases there")] {
+            let e = forges.repo(&format!("{host}/{owner}/x")).unwrap_err();
+            assert!(e.is::<SignIn>() && e.to_string().contains(says), "{e}");
+            assert!(e.to_string().ends_with(&format!("Make a new one: tagalong login https://{host}/{owner}")));
+        }
+        net.heard();
+        forges.private(&format!("{host}/nobody/x"));
+        assert!(forges.latest_tag(&format!("{host}/nobody/x")).unwrap_err().is::<SignIn>());
+        assert!(net.heard().is_empty());
+
+        let about = forges.whose(&host, "mine").unwrap();
+        let (login, ends, more) =
+            if gitlab { ("jo", Some("2027-12-01"), Some("api, k8s_proxy")) } else { ("", None, None) };
+        assert_eq!((about.login.as_str(), about.ends.as_deref(), about.scopes.as_deref()), (login, ends, more));
+        assert!(why(forges.whose(&host, "ended")).contains("doesn't know this token, or it has ended"));
     }
 }
 
@@ -1640,6 +1784,15 @@ mod life {
     pub const SIGNED: &str = include_str!("../tests/data/keys/signed-by-a-friend.asc");
     pub const FRIEND: &str = include_str!("../tests/data/keys/friend.asc");
     pub const ID: &str = include_str!("../tests/data/keys/fingerprint");
+
+    pub const BY_NEXT: &[u8] = file!("by-next.sig");
+    pub const NEXT: &str = include_str!("../tests/data/keys/next.asc");
+    pub const NEXT_ID: &str = include_str!("../tests/data/keys/next-fingerprint");
+    pub const IMPOSTOR: &str = include_str!("../tests/data/keys/impostor.asc");
+    pub const ACQUAINTANCE: &str = include_str!("../tests/data/keys/acquaintance.asc");
+    pub const LATE: &str = include_str!("../tests/data/keys/late.asc");
+    pub const SURE: &str = include_str!("../tests/data/keys/sure.asc");
+    pub const UNSURE: &str = include_str!("../tests/data/keys/unsure.asc");
 }
 
 fn signed(signature: &[u8], keys: &str) -> Result<bool> {
@@ -1711,8 +1864,84 @@ fn a_newer_copy_of_a_key() {
 
 #[test]
 fn a_key_that_somebody_else_signed_too() {
+    // GitLab puts each key of an account into a block of its own
+    assert!(signed(life::BY_PART, &[MAKERS_KEY, life::SIGNED].join("\n")).unwrap());
+    assert!(why(key_in(&[life::FIRST, MAKERS_KEY].concat())).contains("more than one key"));
     assert!(signed(life::BY_PART, life::SIGNED).unwrap());
     assert_eq!(key_in(life::SIGNED).unwrap().name, "A maintainer <maintainer@example.org>");
+}
+
+#[test]
+fn a_key_that_the_old_one_vouches_for() {
+    let id = life::ID.trim();
+    let next = |old: &str, keys: &str| -> Vec<(String, String)> {
+        successors(old, id, keys).into_iter().map(|(key, since)| (key.fingerprint, since)).collect()
+    };
+    let good = [(life::NEXT_ID.trim().to_string(), "2026-07-15".to_string())];
+    let account = [life::FIRST, life::IMPOSTOR, life::ACQUAINTANCE, life::NEXT, KEYS].join("\n");
+    assert_eq!(next(life::FIRST, &account), good, "only the one that the maintainer signed as their own");
+    assert_eq!(next(life::REPLACED, life::NEXT), good, "it was signed before the old one was given up");
+    assert!(next(life::STOLEN, life::NEXT).is_empty(), "whoever stole it could have signed that");
+    assert!(next(life::UNSAID, life::NEXT).is_empty());
+
+    assert_eq!(next(life::FIRST, life::LATE).len(), 1);
+    assert!(next(life::REPLACED, life::LATE).is_empty(), "it can't say anything any more by then");
+    assert_eq!(next(life::FIRST, life::SURE).len(), 1);
+    assert!(next(life::FIRST, life::UNSURE).is_empty());
+    // Both in one key, as in a copy to which the second one was added
+    let key = |text: &str| pgp::composed::Deserializable::from_string(text).unwrap().0;
+    let (mut both, before): (pgp::composed::SignedPublicKey, pgp::composed::SignedPublicKey) =
+        (key(life::UNSURE), key(life::SURE));
+    both.details.users[0].signatures.extend(before.details.users[0].signatures.clone());
+    assert!(next(life::FIRST, &both.to_armored_string(None.into()).unwrap()).is_empty());
+    // One's own name on it isn't enough, nor is the other key's word for itself
+    assert!(successors(life::NEXT, life::NEXT_ID.trim(), life::FIRST).is_empty());
+}
+
+#[test]
+fn somebody_elses_key_is_named() {
+    // Whoever took over the account has a key of their own in it
+    let dir = tempfile::tempdir().unwrap();
+    let mut forge = by_a_life(life::BY_NEXT);
+    forge.keys = life::NEXT.into();
+    let f = Followed { key: Some(MAKER.into()), ..followed(&forge, Level::Signed) };
+    let system = arch([("chimp", "0.10.0-1")]);
+    let said = why(desk(&forge, &system, dir.path()).update(&f, MAKERS_KEY));
+    let other = life::NEXT_ID.trim();
+    let sig = "chimp-0.10.2-1-any.pkg.tar.zst.sig";
+    assert!(
+        said.contains(&format!("{sig} is signed with another key, {other}, than the one you trust, {MAKER}")),
+        "{said}"
+    );
+    assert!(!said.contains("The releases before") && said.contains("Ask them first"), "{said}");
+}
+
+#[test]
+fn a_maintainer_with_a_new_key() {
+    let mut forge = by_a_life(life::BY_NEXT);
+    for keys in [life::FIRST, life::IMPOSTOR, life::ACQUAINTANCE] {
+        let dir = tempfile::tempdir().unwrap();
+        forge.keys = keys.into();
+        session(&forge, dir.path(), |s| assert!(!why(update_one(s)).contains("new key")));
+    }
+    forge.keys = [life::REPLACED, life::NEXT].concat();
+    let dir = tempfile::tempdir().unwrap();
+    let id = |s: &Session| s.store.repos[0].key.clone().unwrap();
+    session(&forge, dir.path(), |s| {
+        let f = s.store.repos[0].clone();
+        assert_eq!(s.update_one(&f, true).unwrap().len(), 1);
+        assert_eq!(id(s), life::ID.trim(), "looking doesn't change it");
+        let said = why(update_one(s));
+        assert!(said.contains("Trust the new key for this repository from now on? There is nobody to ask"), "{said}");
+        assert_eq!(id(s), life::ID.trim());
+        // You said yes for another one of theirs
+        let other = Followed { repo: "github.com/shanefagan/x".into(), key: Some(life::NEXT_ID.trim().into()), ..f };
+        s.store.put(other, Some(life::NEXT)).unwrap();
+        assert_eq!(update_one(s).unwrap().len(), 1);
+        assert_eq!(id(s), life::NEXT_ID.trim());
+    });
+    forge.keys = String::new();
+    session(&forge, dir.path(), |s| assert_eq!(s.store.key(&id(s)).unwrap(), key_in(life::NEXT).unwrap().armored));
 }
 
 #[test]
@@ -1750,7 +1979,7 @@ fn session<T>(forge: &Fake, dir: &Path, then: impl FnOnce(&mut Session) -> T) ->
         store.put(f, Some(life::FIRST)).unwrap();
     }
     let system = arch([("chimp", "0.10.0-1")]);
-    then(&mut Session { desk: desk(forge, &system, dir), store })
+    then(&mut Session { desk: desk(forge, &system, dir), store, notes: Notes::at(dir.join("over.json")) })
 }
 
 fn update_one(s: &mut Session) -> Result<Vec<Checked>> {
@@ -1816,7 +2045,7 @@ fn a_key_that_is_gone_from_the_account() {
     });
     forge.keys = String::new();
     session(&forge, dir.path(), |s| {
-        assert!(why(update_one(s)).contains("install it anyway?")); // nobody is there to answer
+        assert!(why(update_one(s)).contains("Install it anyway?")); // nobody is there to answer
         assert!(account(s).is_some(), "and so it is asked again");
     });
     // One that never was in the account isn't missed there

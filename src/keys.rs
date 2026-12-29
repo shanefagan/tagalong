@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{PublicKey, RevocationCode, Signature, SignatureType};
-use pgp::types::{ExpirationDuration, KeyDetails, Tag, Timestamp, VerifyingKey};
+use pgp::types::{ExpirationDuration, KeyDetails, SignedUser, Tag, Timestamp, VerifyingKey};
 
 use crate::words::{day, plain};
 
@@ -93,10 +93,20 @@ fn own_parts(mut key: SignedPublicKey) -> SignedPublicKey {
     key
 }
 
-/// The keys in a block. An account without any has a block with only a note in it.
+/// The keys in a text, with everything that anybody signed. GitHub puts all of an account's keys into one block, and
+/// GitLab each into its own. An account without any has a block with only a note in it.
+fn all_in(armored: &str) -> Vec<SignedPublicKey> {
+    const BEGIN: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+    let blocks = armored.split(BEGIN).skip(1).map(|rest| format!("{BEGIN}{rest}"));
+    let read = |block: String| {
+        let (keys, _) = SignedPublicKey::from_armor_many(block.as_bytes()).ok()?;
+        Some(keys.flatten().collect::<Vec<_>>())
+    };
+    blocks.filter_map(read).flatten().collect()
+}
+
 fn read(armored: &str) -> Vec<SignedPublicKey> {
-    let Ok((keys, _)) = SignedPublicKey::from_armor_many(armored.as_bytes()) else { return Vec::new() };
-    keys.flatten().map(own_parts).collect()
+    all_in(armored).into_iter().map(own_parts).collect()
 }
 
 fn signer(key: &SignedPublicKey) -> Result<Signer> {
@@ -124,6 +134,16 @@ fn find(armored: &str, id: &str) -> Option<SignedPublicKey> {
 /// Whether this key is among them.
 pub fn is_in(armored: &str, id: &str) -> bool {
     find(armored, id).is_some()
+}
+
+/// Whether a signature that says it is by `claimed` could be by one of these keys or their parts.
+pub fn could_be(armored: &str, claimed: &str) -> bool {
+    let is = |key: &dyn KeyDetails| {
+        [key.fingerprint().to_string(), key.legacy_key_id().to_string()]
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(claimed))
+    };
+    read(armored).iter().any(|k| is(&k.primary_key) || k.public_subkeys.iter().any(|p| is(&p.key)))
 }
 
 fn add<T: PartialEq>(to: &mut Vec<T>, from: Vec<T>) {
@@ -160,6 +180,52 @@ pub fn revoked(armored: &str, id: &str) -> Option<Revoked> {
     Revoked::among(&find(armored, id)?.details.revocation_signatures, SignatureType::KeyRevocation)
 }
 
+/// The address in a key's name: `Jo <jo@example.org>`.
+fn address(user: &SignedUser) -> Option<String> {
+    let name = String::from_utf8_lossy(user.id.id()).to_lowercase();
+    let (_, rest) = name.rsplit_once('<')?;
+    rest.strip_suffix('>').filter(|a| a.contains('@')).map(str::to_string)
+}
+
+/// Those of the keys that the owner of an old one says are theirs, too, and since which day. The old key signed them,
+/// and with an address that it has itself: one's friends' keys are signed as well, but not with one's own address.
+pub fn successors(old: &str, id: &str, keys: &str) -> Vec<(Signer, String)> {
+    let Some(old) = find(old, id) else { return Vec::new() };
+    let revoked = Revoked::among(&old.details.revocation_signatures, SignatureType::KeyRevocation);
+    if revoked.as_ref().is_some_and(|r| r.all) {
+        return Vec::new(); // somebody else could have done that
+    }
+    // Once it is given up or has ended, it can't say anything more
+    let last = [revoked.map(|r| r.at.into()), end_of(&old)].into_iter().flatten().min().unwrap_or(u64::MAX);
+    let addresses: Vec<String> = old.details.users.iter().filter_map(address).collect();
+    let says = |new: SignedPublicKey| {
+        let key = own_parts(new.clone());
+        if fingerprint(&key.primary_key) == id || !key.details.revocation_signatures.is_empty() {
+            return None;
+        }
+        let own = |u: &&SignedUser| {
+            key.details.users.iter().any(|k| k.id == u.id) && address(u).is_some_and(|a| addresses.contains(&a))
+        };
+        let since = new.details.users.iter().filter(own).filter_map(|user| {
+            let by_old = |s: &&Signature| {
+                let (new, old) = (&new.primary_key, &old.primary_key);
+                s.verify_third_party_certification(new, old, Tag::UserId, &user.id).is_ok()
+            };
+            let made = |s: &Signature| s.created().map_or(u64::MAX, |t| t.as_secs().into());
+            let (back, given): (Vec<_>, Vec<_>) =
+                user.signatures.iter().filter(by_old).partition(|s| s.typ() == Some(SignatureType::CertRevocation));
+            let back = back.into_iter().map(made).max();
+            let counts = |s: &&Signature| {
+                s.hash_alg().is_some_and(is_good)
+                    && s.signature_expiration_time().is_none_or(|e| e == ExpirationDuration::NoExpiration)
+            };
+            given.into_iter().filter(counts).map(made).find(|at| *at < last && back.is_none_or(|back| *at > back))
+        });
+        Some((signer(&key).ok()?, day(since.min()?)))
+    };
+    all_in(keys).into_iter().filter_map(says).collect()
+}
+
 /// When something made at `from` ends. The newest of its signatures says for how long it is good.
 fn end<'a>(from: Timestamp, signatures: impl Iterator<Item = &'a Signature>) -> Option<u64> {
     let newest = signatures.max_by_key(|s| s.created())?;
@@ -167,6 +233,12 @@ fn end<'a>(from: Timestamp, signatures: impl Iterator<Item = &'a Signature>) -> 
         ExpirationDuration::NoExpiration => None,
         ExpirationDuration::Expiring { duration } => Some(u64::from(from.as_secs()) + u64::from(duration.get())),
     }
+}
+
+/// When a whole key ends.
+fn end_of(key: &SignedPublicKey) -> Option<u64> {
+    let own = key.details.users.iter().flat_map(|u| &u.signatures).filter(|s| s.is_certification());
+    end(key.primary_key.created_at(), own.chain(&key.details.direct_signatures))
 }
 
 /// Something with a signature on it.
@@ -222,12 +294,15 @@ pub fn claimed_key(signature: &[u8]) -> Option<String> {
     message.signatures().first().and_then(of)
 }
 
+fn is_good(hash: HashAlgorithm) -> bool {
+    use HashAlgorithm::{Sha3_256, Sha3_512, Sha256, Sha384, Sha512};
+    matches!(hash, Sha256 | Sha384 | Sha512 | Sha3_256 | Sha3_512)
+}
+
 /// Which of the keys signed it. Subkeys count for their key. An error if it is by one of them, but doesn't count.
 fn who_signed(signed: &impl Signed, keys: &str) -> Result<Option<Signer>> {
-    use HashAlgorithm::{Sha3_256, Sha3_512, Sha256, Sha384, Sha512};
     for hash in signed.signatures().iter().filter_map(Signature::hash_alg) {
-        let good = matches!(hash, Sha256 | Sha384 | Sha512 | Sha3_256 | Sha3_512);
-        ensure!(good, "it is signed with {hash}, which others can forge by now");
+        ensure!(is_good(hash), "it is signed with {hash}, which others can forge by now");
     }
     let made = signed.signatures().iter().filter_map(Signature::created).max().context("it has no date")?;
     let counts = |revoked: Option<Revoked>, end: Option<u64>, what: &str| {
@@ -256,9 +331,7 @@ fn who_signed(signed: &impl Signed, keys: &str) -> Result<Option<Signer>> {
             counts(revoked, end(part.key.created_at(), bound), &format!("a part of the key {id}"))?;
         }
         let revoked = Revoked::among(&details.revocation_signatures, SignatureType::KeyRevocation);
-        let own = details.users.iter().flat_map(|u| &u.signatures).filter(|s| s.is_certification());
-        let end = end(key.primary_key.created_at(), own.chain(&details.direct_signatures));
-        counts(revoked, end, &format!("the key {id}"))?;
+        counts(revoked, end_of(&key), &format!("the key {id}"))?;
         return signer(&key).map(Some);
     }
     Ok(None)

@@ -84,7 +84,7 @@ pub fn cache_dir() -> Result<PathBuf> {
 }
 
 /// Writes next to the file and renames, so that a crash leaves the old one.
-fn write(path: &Path, text: &str) -> Result<()> {
+pub fn write(path: &Path, text: &str) -> Result<()> {
     let new = path.with_extension("new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path).with_context(|| format!("{} can't be written", path.display()))
@@ -152,6 +152,18 @@ impl Store {
             f.trying = what;
         }
         self.save()
+    }
+
+    /// What was installed proves this much. From now on nothing less will do.
+    pub fn proved(&mut self, repo: &str, level: Level) -> Result<()> {
+        let mut better = false;
+        for f in self.repos.iter_mut().filter(|f| f.repo == repo && f.key.is_some()) {
+            better = f.proof != level && !level.is_less_than(f.proof);
+            if better {
+                f.proof = level;
+            }
+        }
+        if better { self.save() } else { Ok(()) }
     }
 
     pub fn keep_key(&self, id: &str, armored: &str) -> Result<()> {

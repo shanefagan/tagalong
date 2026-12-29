@@ -49,12 +49,14 @@ they built and checks it. Without `--dry-run` it installs that, which takes the 
 commit under `trying`, and the next release replaces it. The project's workflow has to keep its packages with
 `actions/upload-artifact`; the guide has a section about it.
 
-To see where things are, `list --json` has what is followed and installed, and `check --json` what has something newer.
-`check` ends with 10 if anything has. 1 is always an error or a no.
+To see where things are, `list --json` has what is followed and installed. `check --json` has what is newer under
+`updates`, and what couldn't be checked under `failed`. `check` ends with 10 if there are updates. 1 is always an error
+or a no. All fields are in <https://github.com/shanefagan/tagalong/blob/main/docs/stable.md>.
 
 ## Set up a project
 
-1. Read [the guide](https://github.com/shanefagan/tagalong/blob/main/docs/your-repository.md). It has a workflow to copy.
+1. Read [the guide](https://github.com/shanefagan/tagalong/blob/main/docs/your-repository.md). It has a workflow to
+   copy.
 2. Find out how the project is built and where its version is. Make packages at least for the person's own distribution.
 3. Prefer that GitHub builds them, with `actions/attest-build-provenance` for every file, and that the workflow makes a
    draft for `tagalong sign`. Anything else (a private repository, GitLab, Codeberg, built by hand) needs a list of

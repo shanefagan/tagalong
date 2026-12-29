@@ -8,7 +8,8 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 **Used, not only tested**
 
 - [ ] A month of updates on a real computer, tagalong's own among them
-- [ ] A real release that is refused, to see whether the message is enough to know what to do
+- [x] Releases that are refused, played through on a Forgejo and a GitLab server, to see whether each message is
+  enough to know what to do. Six weren't
 - [x] openSUSE: installing, updating, going back and the same version again, with a real zypper in a container
 - [ ] ARM: the packages are built and tried in containers, but nobody has used them on such a computer
 
@@ -20,14 +21,14 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 **Which version**
 
 - [x] The newest by its version, and not what the server calls the latest; `--series` to stay with an older one
-- [ ] Say when a series gets no more updates, so that nobody stays with it by accident
+- [x] Say when a series gets no more updates, so that nobody stays with it by accident, or when a project was archived
 
 **Who made it**
 
 - [x] GitLab, Codeberg and other Forgejo servers, for signed files
-- [ ] Private projects there: `tagalong login https://gitlab.com/owner`
+- [x] Private projects there: `tagalong login https://gitlab.com/owner`
 - [x] Keys that change: renewed, ended, with new subkeys, replaced or revoked
-- [ ] A maintainer who changes to a new key: accept it in one step if the old key signed the new one
+- [x] A maintainer who changes to a new key: accept it in one step if the old key signed the new one
 - [x] `tagalong sign`: a signature on each package and on the list of checksums, made on the maintainer's computer
 - [x] The first release of tagalong that has them (0.3.0)
 - [ ] The first release of Blocker that has them
@@ -42,7 +43,7 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 **The rest**
 
 - [x] [A changelog](CHANGELOG.md), from which the notes of a release are made
-- [ ] The stable parts written down, with a test that notices when one changes
+- [x] [The stable parts written down](docs/stable.md), with a test that notices when one changes
 - [x] Man page, and completions for fish, bash and zsh that know what you follow
 - [x] `SECURITY.md`: what counts as a hole, and where to report it
 - [x] [What tagalong expects of a repository](docs/your-repository.md), for people and for agents

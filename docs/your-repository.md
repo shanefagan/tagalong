@@ -156,7 +156,8 @@ gpg --keyserver hkps://keys.openpgp.org --send-keys YOUR_KEY
 | make it last longer, or add a subkey to sign with | nothing: it goes on |
 | let it end | releases that you sign afterwards are refused |
 | take it out of your account | they are asked at the next release whether they know why |
-| **revoke it**, because you have a new one (`superseded`, `no longer used`) | what you signed before still counts. The next release is refused, with the advice to compare the new key and add you again |
+| take [a new key](#a-new-key) that the old one signed | they see both keys at the next release, and say yes once |
+| **revoke it**, because you have a new one (`superseded`, `no longer used`) | what you signed before still counts, also your signature on the new key. If there is none, the next release is refused, with the advice to compare the new key and add you again |
 | **revoke it**, because somebody else may have it (`compromised`, or no reason) | a warning with the next daily check, and nothing that it ever signed is installed any more |
 
 **If your key was stolen,** revoke it right away. gpg made a certificate for that together with the key:
@@ -171,8 +172,24 @@ gpg --keyserver hkps://keys.openpgp.org --send-keys FINGERPRINT
 This works too if you can't get into your account any more. Once somebody's tagalong has seen it, it stays revoked
 there, even if it disappears from the servers. Keep a copy of the `.rev` file where the key isn't.
 
-**A new key** can't be told from one that a thief made, so your followers have to accept it: sign the next release
-with it, put its fingerprint where you had the old one, and tell them. They run `tagalong add` again and see both.
+### A new key
+
+Sign the new key with the old one, while you still have that. Then your followers only have to say yes, once:
+
+```
+gpg --quick-generate-key "You <you@example.org>" ed25519 sign 3y
+gpg --local-user OLD_KEY --quick-sign-key NEW_KEY
+gpg --armor --export NEW_KEY         # add this to your account, next to the old one
+```
+
+- The mail address has to be one that the old key has too. That is how your own key is told from a friend's key that
+  you signed.
+- Export it again after you signed it. If the new key is in your account already, remove it and add this copy.
+- Sign it before you revoke the old one, or before that ends. Revoke the old one afterwards, as `superseded`.
+- A server for keys leaves out such signatures, so it has to be your account on GitHub, GitLab or Codeberg.
+
+If the old key is lost or was stolen, nothing can show that the new one is yours. Sign the next release with it, put
+its fingerprint where you had the old one, and tell people. They run `tagalong add` again and see both.
 
 ## A workflow that does it
 
@@ -284,6 +301,10 @@ maintainers](https://github.com/shanefagan/blocker/blob/main/docs/policy.md#for-
 |---|---|
 | the tag … is only a name for a commit | It was made with `git tag`, not `git tag -s`. The next version repairs that; don't move a tag |
 | … is by …, which isn't in the maintainer's account | The public key isn't there, or another key signed |
+| … is signed with another key, …, than the one you trust | You have [a new key](#a-new-key), and the old one didn't sign it |
+| … is by the right key, but for something else | A file was changed after you signed it. Sign the list last, after everything is built |
+| … is signed, but … isn't in it | The list of checksums has to name every package |
+| This one may not be from the maintainer | You signed the releases before. This one has no signature that counts, for the reason in front of it |
 | nothing that is signed links the files to it | Your tag is signed, but there is no signature, record or immutable release for the files |
 | GitHub's signed statement about … doesn't check out | The record is from another commit, tag or workflow. Often the step that attests is in a reusable workflow |
 | … has no … for … It has … | No package for this distribution or processor, or the file has an unusual name |

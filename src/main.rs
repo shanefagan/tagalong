@@ -10,6 +10,7 @@ mod forges;
 mod github;
 mod keys;
 mod manual;
+mod over;
 mod package;
 mod proof;
 mod secret;
@@ -23,6 +24,7 @@ mod words;
 use std::cell::OnceCell;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -33,6 +35,7 @@ use crate::commands::Session;
 use crate::follow::Desk;
 use crate::forges::Forges;
 use crate::github::GitHub;
+use crate::over::Notes;
 use crate::package::Family;
 use crate::proof::Trust;
 use crate::secret::Secrets;
@@ -156,9 +159,9 @@ enum Command {
         #[arg(add = ArgValueCompleter::new(completion::followed))]
         repo: String,
     },
-    /// Keep a token from GitHub that reads somebody's private repositories. Only that and `try` use it
+    /// Keep a token that reads somebody's private repositories, on GitHub or another server. Only that and `try` use it
     Login {
-        /// Whose repositories: https://github.com/owner
+        /// Whose repositories: https://github.com/owner, https://gitlab.com/group
         owner: String,
     },
     /// Forget that token
@@ -233,17 +236,21 @@ fn run(command: Command) -> Result<u8> {
         Command::Sign { repo, tag, yes } => return sign::command(repo, tag, *yes),
         _ => {}
     }
-    let secrets = Secrets::at(config_dir()?, true);
-    let forges = Forges::new(GitHub::new(Box::new(move |owner| secrets.find(owner)))?);
+    let secrets = Rc::new(Secrets::at(config_dir()?, true));
+    let find = || -> github::Find {
+        let secrets = secrets.clone();
+        Box::new(move |owner| secrets.find(owner))
+    };
+    let forges = Forges::new(GitHub::new(find())?).with_tokens(find());
     let github = &forges.github;
     match &command {
-        Command::Login { owner } => return secret::login(github, owner),
+        Command::Login { owner } => return secret::login(&forges, owner),
         Command::Logout { owner } => return secret::logout(owner),
         _ => {}
     }
     let store = Store::open()?;
     for f in store.repos.iter().filter(|f| f.private) {
-        github.private(forges::split(&f.repo).1);
+        forges.private(&f.repo);
     }
     let family = Family::detect()?;
     let cache = cache_dir()?;
@@ -256,7 +263,7 @@ fn run(command: Command) -> Result<u8> {
         fetch_trust: Box::new(|| Trust::fetch(github, &cache.join("trust"))),
         trust: OnceCell::new(),
     };
-    let mut session = Session { desk, store };
+    let mut session = Session { desk, store, notes: Notes::at(cache.join("over.json")) };
     match command {
         Command::Look { repo, packages, json } => session.look(&repo, &packages, json),
         Command::Add { repo, key, signer, packages, series, allow_unsigned, no_install } => {

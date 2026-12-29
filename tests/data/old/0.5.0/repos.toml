@@ -1,0 +1,40 @@
+# Written by tagalong add and remove.
+
+[[repo]]
+repo = "github.com/shanefagan/blocker"
+id = 1
+packages = ["blocker", "blocker-core"]
+key = "351BB1F42821DB17E8150A8F4E29164D00A85202"
+signed-by = "Shane Fagan <shane@performativenonsense.com>"
+account = "github.com/shanefagan"
+proof = "signed"
+
+[repo.trying]
+commit = "70e37720000000000000000000000000000000000"
+branch = "main"
+version = "0.43.0-1"
+after = "0.43.0"
+
+[[repo]]
+repo = "github.com/shanefagan/chimp"
+id = 2
+private = true
+packages = ["chimp"]
+series = "0.10"
+key = "351BB1F42821DB17E8150A8F4E29164D00A85202"
+signed-by = "Shane Fagan <shane@performativenonsense.com>"
+proof = "release"
+
+[[repo]]
+repo = "github.com/someone/unsigned"
+id = 3
+packages = ["unsigned"]
+proof = "checksum"
+
+[[repo]]
+repo = "gitlab.com/group/sub/app"
+id = 4
+packages = ["app"]
+key = "351BB1F42821DB17E8150A8F4E29164D00A85202"
+signed-by = "Shane Fagan <shane@performativenonsense.com>"
+proof = "signed"

@@ -22,7 +22,8 @@ tagalong decides which packages your package manager gets. So these are holes, w
   that a machine of somebody else took part
 - what a repository or a package contains runs or changes something before you agree to install it, or changes what you
   see when you are asked
-- a token goes to anybody but GitHub
+- a token goes to any other server than the one it is from
+- a new key counts without your yes, or tagalong says that the old one signed it when it didn't
 - a user without root's rights gets them
 
 ## What doesn't
