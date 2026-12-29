@@ -33,7 +33,7 @@ there may be more fields, and more values.
 | `updates[]` | `repo`, the version you have (`installed`) and the `newest`, and `trying` as below |
 | `failed[]` | `repo`, and `why` it couldn't be checked |
 | `revoked[]` | keys that don't count any more: `key`, `day`, `why`, and the `repos` you trust it for |
-| `over[]` | what gets no more updates: `repo`, and `what`: `archived`, or `series`. Then there are also the `series`, its `last` version, its day (`since`), and the `newest` version |
+| `over[]` | what gets no more updates: `repo`, and `what`: `archived`, `series`, or `pinned`. For a series there are also the `series`, its `last` version, its day (`since`), and the `newest` version. For something `pinned`, the `newest` one is what you pass by |
 
 **`tagalong list --json`** is a list with one entry for each repository:
 
@@ -41,11 +41,20 @@ there may be more fields, and more values.
 |---|---|
 | `repo`, `private` | its address without `https://`, and whether it needs a token |
 | `packages[]` | `name`, and the version that is `installed` |
-| `series` | the versions that you stay with |
+| `series` | the versions that you stay with: `1.9`, or only one with `=1.9.5` |
 | `key`, `signed_by` | the fingerprint of the key you trust, and the name in it. `null`: you allowed it without one |
 | `proof` | how well its files could be checked: `signed`, `build`, `release` or `checksum` |
 | `revoked` | the day on which the key was revoked |
 | `trying` | the commit, if what you have is from `tagalong try` |
+
+**`tagalong versions NAME --json`**
+
+| | |
+|---|---|
+| `repo`, `series` | its address, and what you stay with, as above |
+| `versions[]` | the last releases, the highest `version` first, with its `tag` and the `day` it came out |
+| `versions[].finished` | whether it's neither a pre-release nor called something like `-rc.1` |
+| `versions[].installed`, `versions[].for_this_system` | whether you have it, and whether there is a package that would fit |
 
 **`tagalong look ADDRESS --json`**
 

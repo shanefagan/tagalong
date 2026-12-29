@@ -4,6 +4,9 @@ What changed for people who use tagalong. The notes of each release are taken fr
 
 ## Not released yet
 
+- `tagalong pin name 1.9.5` gets that version, also if it's older than what you have, and stays with it. `pin name 1.9`
+  stays with all of 1.9, `pin name` with what you have now, and `unpin name` goes on with the newest.
+- `tagalong versions name` shows which versions there are, when they came out, and which one you have.
 - The packages for Debian, Fedora, openSUSE and Arch say that they need `ca-certificates`. Without it, tagalong couldn't
   reach anything, and its words for that were hard to understand.
 - An update right after a release came out could say that there is no release. It says now to try again in a few minutes.

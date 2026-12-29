@@ -53,6 +53,7 @@ const MORE: [(&str, &[(&str, &str)]); 4] = [
             ("tagalong look https://github.com/shanefagan/blocker", "See what a repository would bring, first."),
             ("tagalong add https://github.com/shanefagan/blocker", "Follow it, and install its package."),
             ("tagalong update", "Install what is new."),
+            ("tagalong pin blocker 0.42.0", "Go back to this version, and stay with it until tagalong unpin blocker."),
             ("tagalong try blocker --wait", "Install what is built from the commit that was just pushed."),
             ("systemctl --user enable --now tagalong.timer", "Look for updates once a day, with a notification."),
         ],

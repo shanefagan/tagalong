@@ -28,6 +28,8 @@ You are asked once for each maintainer: the next repository of theirs that is si
 | `tagalong try owner/name` | install what was built from its newest commit, before there is a release, see [below](#before-there-is-a-release) |
 | `tagalong completions fish` | what a shell needs for Tab, also for `bash` and `zsh`. The packages bring it, and `man tagalong` |
 | `tagalong list` | what you follow, and whose key you trust for it |
+| `tagalong versions name` | the versions there are, and which one you have |
+| `tagalong pin name 1.9.5` | get this version, also if it's older, and stay with it (`unpin` ends that), see [below](#staying-with-a-version) |
 | `tagalong remove owner/name` | stop following it; the package stays |
 | `tagalong login https://github.com/owner` | keep a token that reads their private repositories, on GitLab and Codeberg too (`logout` forgets it) |
 | `tagalong release v1.2.3` | for your own project: a whole release with one command, see [below](#for-maintainers) |
@@ -72,8 +74,23 @@ Many projects look after more than one version. What GitHub or GitLab call the *
 last one that came out, such as 1.9.5 a week after 2.1. tagalong goes by the version instead, and leaves out what
 isn't finished yet.
 
-To stay with an older version that still gets updates, say so: `tagalong add ADDRESS --series 1.9` takes 1.9.6 when it
-comes, but not 2.2. Add it again without `--series` to move on.
+### Staying with a version
+
+A new version may break something that you need, or you may not want the next big one yet:
+
+| | |
+|---|---|
+| `tagalong versions blocker` | which there are |
+| `tagalong pin blocker` | stay with what you have now |
+| `tagalong pin blocker 0.42.0` | get exactly 0.42.0, and stay there |
+| `tagalong pin blocker 0.40` | get the newest of 0.40, and what is still to come in it: 0.40.2, but not 0.43 |
+| `tagalong unpin blocker` | go on with the newest |
+
+What you choose is checked like an update, only that it may be older. If it proves less than what you have, because its
+maintainer signed less at that time, you are asked. An older version also has the holes that were closed since, so
+`check` and `list` go on telling you what the newest one is, and the daily check says once that there is a newer one.
+
+If you don't have it yet, `tagalong add ADDRESS --series 0.40` begins with that.
 
 ### When there won't be any more updates
 

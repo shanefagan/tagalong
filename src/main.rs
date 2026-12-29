@@ -13,6 +13,7 @@ mod keys;
 mod manual;
 mod over;
 mod package;
+mod pin;
 mod proof;
 mod release;
 mod rpm;
@@ -137,6 +138,38 @@ enum Command {
         /// Go back to the newest release now
         #[arg(long, conflicts_with_all = ["branch", "wait"])]
         back: bool,
+    },
+    /// Show the versions of a repository that you could have
+    Versions {
+        /// One that you follow, or the address of any
+        #[arg(add = ArgValueCompleter::new(completion::followed))]
+        repo: String,
+        /// All that are known, and not only the last ones
+        #[arg(long)]
+        all: bool,
+        /// For programs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stay with a version, also an older one: updates pass it by until you say `unpin`
+    Pin {
+        /// One that you follow: its address, or the end of it, such as owner/name
+        #[arg(add = ArgValueCompleter::new(completion::followed))]
+        repo: String,
+        /// Such as 1.9.5, or 1.9 for the newest of 1.9 and what is still to come in it. Without one, what you have now
+        version: Option<String>,
+        /// Only this version, even if there are more that begin like that
+        #[arg(long, requires = "version")]
+        only: bool,
+        /// Download and check everything, but install nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Go on with the newest version
+    Unpin {
+        /// Its address, or the end of it: owner/name
+        #[arg(add = ArgValueCompleter::new(completion::followed))]
+        repo: String,
     },
     /// Show what you follow and whose key you trust for it
     List {
@@ -301,6 +334,9 @@ fn run(command: Command) -> Result<u8> {
         Command::Try { repo, branch, wait, dry_run, .. } => {
             session.try_out(&repo, branch.as_deref(), wait.map(|m| Duration::from_secs(60 * m)), dry_run)
         }
+        Command::Versions { repo, all, json } => session.versions(&repo, all, json),
+        Command::Pin { repo, version, only, dry_run } => session.pin(&repo, version.as_deref(), only, dry_run),
+        Command::Unpin { repo } => session.unpin(&repo),
         Command::List { json } => session.list(json),
         Command::Remove { repo } => session.remove(&repo),
         Command::InstallChecked { .. }

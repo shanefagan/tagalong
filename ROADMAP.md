@@ -21,6 +21,7 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 **Which version**
 
 - [x] The newest by its version, and not what the server calls the latest; `--series` to stay with an older one
+- [x] `versions`, `pin` and `unpin`: see what there is, choose one, go back to an older one, and stay with it
 - [x] Say when a series gets no more updates, so that nobody stays with it by accident, or when a project was archived
 
 **Who made it**

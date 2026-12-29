@@ -330,6 +330,11 @@ impl Desk<'_> {
     /// `have` is the version you have, if any: nothing is asked about a release that isn't newer.
     pub fn newest(&self, repo: &str, have: Option<&str>, series: Option<&str>) -> Result<Option<(String, String)>> {
         let Some(latest) = self.forge.latest_tag(repo)? else { return Ok(None) };
+        if let Some(only) = series.and_then(|s| s.strip_prefix('=')) {
+            let wanted = have.is_none_or(|have| self.system.newer(only, have).unwrap_or(false));
+            let tag = if wanted { self.exactly(repo, only)? } else { None };
+            return Ok(tag.map(|tag| (tag, latest)));
+        }
         let version = tag_version(&latest);
         let newer = |a: &str, b: &str| self.system.newer(a, b).unwrap_or(false);
         let fits = |tag: &str| series.is_none_or(|s| is_in_series(tag_version(tag), s));
@@ -394,7 +399,7 @@ impl Desk<'_> {
         Ok(have)
     }
 
-    fn files<'r>(&self, repo: &str, release: &'r Release) -> Result<Vec<&'r Asset>> {
+    pub fn files<'r>(&self, repo: &str, release: &'r Release) -> Result<Vec<&'r Asset>> {
         ensure!(
             self.family != Family::Deb || self.forge.app(repo).is_none(),
             "on Debian and Ubuntu, apps from a website can't be checked yet: the maker's signature is in their RPM, and \

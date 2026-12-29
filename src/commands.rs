@@ -16,7 +16,7 @@ use crate::proof::Level;
 use crate::store::{Followed, Store, Trying};
 use crate::trial::Newest;
 use crate::words::{day, plain, spaced};
-use crate::{UPDATES, ask, blocker, complain, forges};
+use crate::{UPDATES, ask, blocker, complain, forges, pin};
 
 pub struct Session<'a> {
     pub desk: Desk<'a>,
@@ -104,7 +104,7 @@ pub fn lines(findings: &[Finding]) -> Vec<(bool, String)> {
 
 /// Prints what a package brings, or what is new in an update. Returns whether that includes something new
 /// that runs as root.
-fn show(desk: &Desk, p: &Checked) -> bool {
+pub fn show(desk: &Desk, p: &Checked) -> bool {
     let look = match desk.look(p) {
         Ok(look) => look,
         Err(e) => {
@@ -146,7 +146,7 @@ pub fn show_all(all: &Brings) {
     }
 }
 
-fn install(packages: &[Checked], desk: &Desk, new: bool) -> Result<bool> {
+pub fn install(packages: &[Checked], desk: &Desk, new: bool) -> Result<bool> {
     let files: Vec<_> = packages.iter().map(|p| (p.sha256.clone(), p.path.clone())).collect();
     let done = hand_over(&files)?;
     if done {
@@ -190,6 +190,7 @@ pub fn look_json(offer: &Offer, desk: &Desk) -> Result<Value> {
 /// Waits until a repository has a newer release, and says meanwhile what is happening. If there is one already, but
 /// a workflow runs for an even newer tag, it waits for that.
 fn wait_for(desk: &Desk, f: &Followed, most: Duration) -> Result<()> {
+    f.is_free()?;
     let start = Instant::now();
     let (_, than) = desk.have(f)?.with_context(|| {
         format!("nothing of {0} is installed, so there is nothing to update: tagalong add https://{0}", f.repo)
@@ -291,7 +292,7 @@ fn over_json(f: &Followed, over: &Over) -> Value {
 }
 
 /// Why nothing that this key signed is installed any more.
-fn given_up(repo: &str, revoked: &Revoked) -> String {
+pub fn given_up(repo: &str, revoked: &Revoked) -> String {
     let (day, why) = (revoked.day(), revoked.why);
     format!(
         "its maintainer revoked the key you trust for it on {day}: {why}. If they have a new one, compare it with \
@@ -311,7 +312,7 @@ impl Session<'_> {
     }
 
     /// The key as it is now, with what its owner changed since. Keeps it.
-    fn renew(&self, repo: &str, account: &str, id: &str) -> Result<Fresh> {
+    pub fn renew(&self, repo: &str, account: &str, id: &str) -> Result<Fresh> {
         let kept = self.store.key(id)?;
         let fresh = self.desk.fresh(repo, account, id, &kept)?;
         if fresh.armored != kept {
@@ -412,13 +413,21 @@ impl Session<'_> {
         {
             println!("  ⚠ {}", over.words(&followed));
         }
+        let before = self.store.get(&followed.repo).and_then(|f| f.series.clone()).filter(|_| series.is_none());
+        let short = followed.short().to_string();
         self.store.put(followed, offer.signer.as_ref().map(|s| s.armored.as_str()))?;
         println!("Following {}.", offer.repo.full_name);
+        if let Some(before) = before {
+            println!("It isn't pinned to {} any more.", before.trim_start_matches('='));
+        }
         if tried {
             println!("You have a build from between two releases. To go back to a release: tagalong try {repo} --back");
             return Ok(0);
         }
-        let packages = self.desk.only_newer(offer.packages, &offer.tag, None)?;
+        let packages = self.desk.only_newer(offer.packages, &offer.tag, None).map_err(|e| match series {
+            Some(series) => anyhow!("{e:#}. To go back to it: tagalong pin {} {series}", short),
+            None => e,
+        })?;
         if packages.is_empty() || new.no_install {
             return Ok(0);
         }
@@ -554,7 +563,11 @@ impl Session<'_> {
         }
         for (f, over) in &found.over {
             if self.notes.is_news(f) {
-                tell(&format!("No more updates for {}", f.repo), &over.words(f));
+                let title = match over {
+                    Over::Pinned { newest } => format!("{} {newest} is there", f.short()),
+                    _ => format!("No more updates for {}", f.repo),
+                };
+                tell(&title, &over.words(f));
             }
         }
         self.notes.save(&self.store.repos);
@@ -643,6 +656,7 @@ impl Session<'_> {
     /// Installs what was built from the newest commit that is signed.
     pub fn try_out(&mut self, repo: &str, branch: Option<&str>, wait: Option<Duration>, dry_run: bool) -> Result<u8> {
         let f = self.store.find(repo)?.clone();
+        f.is_free()?;
         let Some((newest, packages)) = self.trial(&f, branch, wait, dry_run)? else { return Ok(0) };
         if dry_run {
             println!("Checked, not installed.");
@@ -857,10 +871,10 @@ impl Session<'_> {
         self.store.put(with.clone(), Some(&next.fresh.armored))
     }
 
-    fn agree(&self, new: Vec<Checked>, more: bool, dry_run: bool) -> Result<Vec<Checked>> {
+    pub fn agree(&self, new: Vec<Checked>, more: bool, dry_run: bool) -> Result<Vec<Checked>> {
         if more && !dry_run {
             // the question stands under what is new
-            ensure!(ask("Install it anyway?", "run tagalong update yourself")?, "you didn't want what's new in it");
+            ensure!(ask("Install it anyway?", "run this yourself")?, "you didn't want what's new in it");
         }
         Ok(new)
     }
@@ -902,7 +916,7 @@ impl Session<'_> {
                 println!("  not a release: built from {} on {branch}, after {after}", short(commit));
             }
             if let Some(series) = &f.series {
-                println!("  stays with {series}");
+                println!("  {}", pin::words(series));
             }
             match &f.key {
                 Some(key) => {

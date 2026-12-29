@@ -23,7 +23,7 @@ fn a_series_that_the_project_left_behind() {
     assert_eq!(
         words,
         "the last release of 0.10 is 0.10.2, from 2026-01-03, and the newest version is 2.4.0. If you are done with \
-         0.10: tagalong add https://github.com/shanefagan/chimp"
+         0.10: tagalong unpin chimp"
     );
     // A project that rests as a whole hasn't left anything behind
     forge.recent = vec!["v0.10.2".into()];

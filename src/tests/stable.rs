@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::commands::look_json;
+use crate::over::Over;
 use crate::store::Trying;
 
 /// What there is in some JSON, by its place: `packages[].name` is a "string".
@@ -48,7 +49,7 @@ fn commands() -> Value {
     let options = |c: &clap::Command| {
         let mut all: Vec<String> = c
             .get_arguments()
-            .filter(|a| !["help", "version"].contains(&a.get_id().as_str()))
+            .filter(|a| a.get_long().is_none_or(|long| !["help", "version"].contains(&long)))
             .map(|a| match a.get_long() {
                 Some(long) => format!("--{long}{}", if a.get_action().takes_values() { "=" } else { "" }),
                 None => format!("<{}>", a.get_id().as_str().trim_end_matches('s')),
@@ -127,17 +128,28 @@ fn check_and_list() -> [Value; 2] {
     [shapes(&checks), shapes(&lists)]
 }
 
+fn versions() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let mut forge = fake(CHIMP);
+    forge.release.published_at = Some("2026-01-03T10:00:00Z".into());
+    session(&forge, dir.path(), |s| {
+        s.pin("chimp", None, false, false).unwrap();
+        shapes(&[s.versions_json("chimp").unwrap()])
+    })
+}
+
 fn everything() -> Value {
     let [check, list] = check_and_list();
     let file: Value = toml::from_str(include_str!("../../tests/data/old/0.5.0/repos.toml")).unwrap();
     let statuses = json!({"done": 0, "failed": 1, "wrong use": 2, "updates": crate::UPDATES});
     let proofs = [Level::Checksum, Level::Release, Level::Build, Level::Signed].map(|l| json!(l));
+    let newest = String::new;
     let over =
-        [crate::over::Over::Archived, crate::over::Over::Series { last: None, since: None, newest: String::new() }]
+        [Over::Archived, Over::Series { last: None, since: None, newest: newest() }, Over::Pinned { newest: newest() }]
             .map(|o| json!(o)["what"].clone());
     json!({
         "commands": commands(), "exit statuses": statuses, "look --json": look(), "check --json": check,
-        "list --json": list, "values of proof": proofs, "values of over[].what": over, "repos.toml": shapes(&[file]),
+        "list --json": list, "versions --json": versions(), "values of proof": proofs, "values of over[].what": over, "repos.toml": shapes(&[file]),
     })
 }
 

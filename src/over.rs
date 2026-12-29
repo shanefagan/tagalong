@@ -23,6 +23,8 @@ const QUIET: u64 = 180 * DAY;
 pub enum Over {
     /// Its maintainer closed the whole project.
     Archived,
+    /// It isn't over, but you stay with a single version and there is a newer one.
+    Pinned { newest: String },
     Series {
         /// The version of the last release in it, and its day. None: it is too long ago to be found.
         last: Option<String>,
@@ -40,6 +42,10 @@ impl Over {
                 return "its maintainer archived it. What you have goes on working, but nobody mends it any more"
                     .into();
             }
+            Over::Pinned { newest } => {
+                let only = f.only().unwrap_or_default();
+                return format!("you stay at {only}, and there is {newest}. To go on: tagalong unpin {}", f.short());
+            }
             Over::Series { last, since, newest } => (last, since, newest),
         };
         let last = match (last, since) {
@@ -47,8 +53,8 @@ impl Over {
             _ => format!("{series} had no release for a long time"),
         };
         format!(
-            "{last}, and the newest version is {newest}. If you are done with {series}: tagalong add https://{}",
-            f.repo
+            "{last}, and the newest version is {newest}. If you are done with {series}: tagalong unpin {}",
+            f.short()
         )
     }
 }
@@ -62,6 +68,10 @@ impl Desk<'_> {
         let Some(series) = &f.series else { return Ok(None) };
         let Some((newest, _)) = self.newest(&f.repo, None, None)? else { return Ok(None) };
         let version = |tag: &str| plain(tag_version(tag));
+        if let Some(only) = f.only() {
+            let newer = self.system.newer(tag_version(&newest), only)?;
+            return Ok(newer.then(|| Over::Pinned { newest: version(&newest) }));
+        }
         let (last, since) = match self.newest(&f.repo, None, Some(series))? {
             None => (None, None),
             Some((last, _)) => {

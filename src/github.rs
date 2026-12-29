@@ -158,6 +158,8 @@ pub trait Forge {
     fn latest_tag(&self, repo: &str) -> Result<Option<String>>;
     /// The tags of the last releases, or of `many`. Some may be pre-releases, or have no release. Only many are counted.
     fn recent(&self, repo: &str, many: bool) -> Result<Vec<String>>;
+    /// The last releases, with those that aren't finished.
+    fn history(&self, repo: &str) -> Result<Vec<Release>>;
     fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>>;
     fn tag(&self, repo: &str, name: &str) -> Result<TagRef>;
     /// The signed statements about a file, as Sigstore bundles.
@@ -282,6 +284,7 @@ pub struct GitHub {
     looks: Cell<u64>,
     /// Releases that were asked for already, by repository and tag, and when.
     releases: RefCell<HashMap<(String, String), Asked>>,
+    histories: RefCell<HashMap<String, Vec<Release>>>,
     /// Whose newest release was looked up already.
     seen: RefCell<HashSet<String>>,
 }
@@ -339,6 +342,7 @@ impl GitHub {
             tags,
             looks: Cell::new(0),
             releases: RefCell::default(),
+            histories: RefCell::default(),
             seen: RefCell::default(),
         })
     }
@@ -695,6 +699,23 @@ impl Forge for GitHub {
                 other => bail!("GitHub answered {other}"),
             }
         })
+    }
+
+    fn history(&self, repo: &str) -> Result<Vec<Release>> {
+        if let Some(known) = self.histories.borrow().get(repo) {
+            return Ok(known.clone());
+        }
+        let Answer::Found(mut all) = self.api::<Vec<Release>>(repo, "/releases?per_page=100")? else {
+            return Ok(Vec::new());
+        };
+        all.retain(|r| !r.draft);
+        for r in &all {
+            // so that nothing has to be asked again about the one that is chosen
+            let key = (repo.to_string(), r.tag_name.clone());
+            self.releases.borrow_mut().insert(key, (Instant::now(), Some(r.clone())));
+        }
+        self.histories.borrow_mut().insert(repo.to_string(), all.clone());
+        Ok(all)
     }
 
     fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>> {

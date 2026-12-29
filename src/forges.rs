@@ -314,6 +314,28 @@ impl Forges {
         app.releases(&list)
     }
 
+    /// The last ones on a server that isn't GitHub.
+    fn releases(&self, repo: &str, most: usize, only: &str) -> Result<Vec<Release>> {
+        if let Some(app) = self.app(repo) {
+            return self.versions(app);
+        }
+        let (host, path) = split(repo);
+        let mut list: Vec<Release> = match self.kind(host)? {
+            Kind::GitHub => self.github.history(path)?,
+            Kind::Forgejo => {
+                let page = format!("/api/v1/repos/{path}/releases?draft=false{only}&limit={most}");
+                self.json(repo, &page)?.ok_or_else(|| self.no_such(repo))?
+            }
+            Kind::GitLab => {
+                let page = format!("{}/releases?per_page={most}", Self::lab_path(path));
+                let list: Vec<LabRelease> = self.json(repo, &page)?.ok_or_else(|| self.no_such(repo))?;
+                list.into_iter().map(Release::from).collect()
+            }
+        };
+        list.retain(|r| !r.draft);
+        Ok(list)
+    }
+
     fn text(&self, address: &str) -> Result<String> {
         self.github
             .block_on(async {
@@ -381,24 +403,18 @@ impl Forge for Forges {
     }
 
     fn recent(&self, repo: &str, many: bool) -> Result<Vec<String>> {
-        if let Some(app) = self.app(repo) {
-            return Ok(self.versions(app)?.into_iter().map(|r| r.tag_name).collect());
+        if let (GITHUB, path) = split(repo) {
+            return self.github.recent(path, many);
         }
-        let (host, path) = split(repo);
-        let page = if many { 50 } else { 20 }; // Forgejo doesn't give more
-        let list: Vec<Release> = match self.kind(host)? {
-            Kind::GitHub => return self.github.recent(path, many),
-            Kind::Forgejo => {
-                let page = format!("/api/v1/repos/{path}/releases?draft=false&pre-release=false&limit={page}");
-                self.json(repo, &page)?.ok_or_else(|| self.no_such(repo))?
-            }
-            Kind::GitLab => {
-                let page = format!("{}/releases?per_page={page}", Self::lab_path(path));
-                let list: Vec<LabRelease> = self.json(repo, &page)?.ok_or_else(|| self.no_such(repo))?;
-                list.into_iter().map(Release::from).collect()
-            }
-        };
-        Ok(list.into_iter().filter(|r| !r.draft && !r.prerelease).map(|r| r.tag_name).collect())
+        let list = self.releases(repo, if many { 50 } else { 20 }, "&pre-release=false")?;
+        Ok(list.into_iter().filter(|r| !r.prerelease).map(|r| r.tag_name).collect())
+    }
+
+    fn history(&self, repo: &str) -> Result<Vec<Release>> {
+        match split(repo) {
+            (GITHUB, path) => self.github.history(path),
+            _ => self.releases(repo, 50, ""), // Forgejo doesn't give more
+        }
     }
 
     fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>> {

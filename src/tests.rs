@@ -24,6 +24,7 @@ use crate::store::{Followed, Store};
 
 mod apps;
 mod over;
+mod pin;
 mod release;
 mod shell;
 mod stable;
@@ -132,6 +133,14 @@ impl Forge for Fake {
     fn recent(&self, _: &str, many: bool) -> Result<Vec<String>> {
         self.asked.borrow_mut().push(if many { "many" } else { "recent" });
         Ok(self.recent.iter().take(if many { 100 } else { 10 }).cloned().collect())
+    }
+    fn history(&self, _: &str) -> Result<Vec<Release>> {
+        self.asked.borrow_mut().push("many");
+        let mut all = self.recent.clone();
+        if !all.contains(&self.release.tag_name) {
+            all.push(self.release.tag_name.clone());
+        }
+        all.iter().filter(|t| !t.ends_with("(none)")).map(|t| Ok(self.release("", t)?.unwrap())).collect()
     }
     fn release(&self, _: &str, tag: &str) -> Result<Option<Release>> {
         self.asked.borrow_mut().push("release");

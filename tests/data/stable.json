@@ -48,6 +48,12 @@
       "--package=",
       "<repo>"
     ],
+    "pin": [
+      "--dry-run",
+      "--only",
+      "<repo>",
+      "<version>"
+    ],
     "release": [
       "--install-notes",
       "--notes=",
@@ -71,9 +77,17 @@
       "--wait=",
       "<repo>"
     ],
+    "unpin": [
+      "<repo>"
+    ],
     "update": [
       "--dry-run",
       "--wait=",
+      "<repo>"
+    ],
+    "versions": [
+      "--all",
+      "--json",
       "<repo>"
     ]
   },
@@ -131,12 +145,23 @@
   },
   "values of over[].what": [
     "archived",
-    "series"
+    "series",
+    "pinned"
   ],
   "values of proof": [
     "checksum",
     "release",
     "build",
     "signed"
-  ]
+  ],
+  "versions --json": {
+    "repo": "string",
+    "series": "string",
+    "versions[].day": "string",
+    "versions[].finished": "bool",
+    "versions[].for_this_system": "bool",
+    "versions[].installed": "bool",
+    "versions[].tag": "string",
+    "versions[].version": "string"
+  }
 }

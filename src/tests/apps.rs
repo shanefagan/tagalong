@@ -104,6 +104,9 @@ impl Forge for Has {
     fn recent(&self, repo: &str, many: bool) -> Result<Vec<String>> {
         self.forges.recent(repo, many)
     }
+    fn history(&self, repo: &str) -> Result<Vec<Release>> {
+        self.forges.history(repo)
+    }
     fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>> {
         self.forges.release(repo, tag)
     }

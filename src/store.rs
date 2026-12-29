@@ -19,7 +19,7 @@ pub struct Followed {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
     pub packages: Vec<String>,
-    /// You stay with these versions, as in `1.9`.
+    /// You stay with these versions: `1.9`, or only with `=1.9.5`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series: Option<String>,
     /// The fingerprint of the key that signs its tags. None: you allowed it without a signature.
@@ -54,6 +54,22 @@ impl Followed {
     /// Where to look for the key.
     pub fn account(&self) -> String {
         self.account.clone().unwrap_or_else(|| owner_of(&self.repo))
+    }
+
+    /// The end of its address, which is enough for the commands.
+    pub fn short(&self) -> &str {
+        self.repo.rsplit('/').next().unwrap_or_default()
+    }
+
+    /// The version, if you stay with a single one.
+    pub fn only(&self) -> Option<&str> {
+        self.series.as_deref()?.strip_prefix('=')
+    }
+
+    /// Nothing newer will do, as long as you stay with a single version.
+    pub fn is_free(&self) -> Result<()> {
+        let Some(only) = self.only() else { return Ok(()) };
+        bail!("you stay at {only}. If you want something newer, first: tagalong unpin {}", self.short())
     }
 }
 

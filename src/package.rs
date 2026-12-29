@@ -490,6 +490,17 @@ pub fn is_unfinished(version: &str) -> bool {
     short || letters.any(|w| words.contains(&w))
 }
 
+/// Whether two versions are the same one: packages may not have `1.2-rc.1`, and say `1.2~rc1` or `1.2_rc1` instead.
+pub fn is_same(a: &str, b: &str) -> bool {
+    let kind = |c: char| (c.is_ascii_digit(), c.is_alphabetic());
+    let parts = |v: &str| -> Vec<String> {
+        let chars: Vec<char> = v.chars().collect();
+        let words = chars.chunk_by(|a, b| kind(*a) == kind(*b)).filter(|w| w[0].is_alphanumeric());
+        words.map(|w| w.iter().collect()).collect()
+    };
+    parts(a) == parts(b)
+}
+
 /// Whether a version belongs to a series: 1.9.5 and 1.9 to `1.9`, but not 1.91.
 pub fn is_in_series(version: &str, series: &str) -> bool {
     version.strip_prefix(series).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
