@@ -74,13 +74,15 @@ dependencies, of which none has a known vulnerability.
 
 ## After 1.0
 
-- **First: apps that their maker offers on a website of their own, and not in a repository.** Proton Mail, for example:
-  a list of versions as JSON, and an RPM with a signature inside. That needs three things.
-  - A small file for each app with its address, its key and the names of what it depends on in each distribution. It
-    describes, and nothing in it is run. That is the difference to a PKGBUILD.
-  - The signature inside an RPM, checked with the key you trust. A checksum from the same server isn't enough.
-  - On Arch: an Arch package made from the files of the RPM. Until now tagalong only installs what was made for your
-    distribution, so this has to say clearly what it leaves out, such as scripts.
+- **Packages from elsewhere, in a sandbox from the start.** Apps that their maker offers on a website of their own, and
+  packages that were made for another distribution.
+  - The first step is done, on the branch [`apps`](https://github.com/shanefagan/tagalong/tree/apps). A small file says
+    where an app's list of versions is and whose key signs its RPM. The signature inside is checked, and on Arch an Arch
+    package is made from the files. Proton Mail was installed and updated that way.
+  - The same on Debian and Ubuntu.
+  - Packages from other distributions' repositories, which are signed as well.
+  - What wasn't made for your distribution runs in a sandbox by itself (bwrap, through
+    [Blocker](https://github.com/shanefagan/blocker)), and you see what it gets.
 - What the source says about an app, such as a Flatpak manifest in the repository, as a hint for its sandbox
 - Sandboxes for services that run in your session
 - Signatures made with SSH, minisign or cosign, if projects that matter use nothing else
