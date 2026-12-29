@@ -1,12 +1,13 @@
 //! Following a repository: which packages, whether they may be trusted, whether they are newer.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
+use crate::apps;
 use crate::brings::{Brings, Finding};
 use crate::forges::GITHUB;
 use crate::github::{Asset, Forge, Release, Repo, TagRef};
@@ -15,6 +16,7 @@ use crate::package::{
     Family, Meta, System, is_date, is_in_series, is_unfinished, numbers, tag_prefix, tag_version, upstream,
 };
 use crate::proof::{self, Level, TagCheck, Trust};
+use crate::rpm;
 use crate::store::{Followed, Trying};
 use crate::words::plain;
 
@@ -58,18 +60,41 @@ struct Case<'a> {
     sums: Option<Sums>,
     /// Signatures that don't count, and why.
     odd: RefCell<Vec<String>>,
+    /// The server has nothing that would link a file to a tag, so whether that is signed doesn't matter.
+    useless: Cell<bool>,
 }
 
 impl Case<'_> {
     fn new(repo: Repo, release: Release) -> Self {
         let (keys, tag, odd) = (OnceCell::new(), OnceCell::new(), RefCell::default());
-        Self { repo, release, signer: None, pinned: None, followed: None, known: &[], keys, tag, sums: None, odd }
+        Self {
+            repo,
+            release,
+            signer: None,
+            pinned: None,
+            followed: None,
+            known: &[],
+            keys,
+            tag,
+            sums: None,
+            odd,
+            useless: Cell::new(false),
+        }
     }
 
     /// Why no signature on the files counts, if there is one.
     fn why_not(&self) -> String {
         let of_the_list = self.sums.iter().map(|s| s.why.clone()).filter(|why| !why.is_empty());
         of_the_list.chain(self.odd.borrow().iter().cloned()).collect::<Vec<_>>().join("; ")
+    }
+
+    /// The same, after what is wrong with the tag.
+    fn reason(&self, of_the_tag: &str) -> String {
+        match self.why_not() {
+            why if why.is_empty() => of_the_tag.into(),
+            why if self.useless.get() => why,
+            why => format!("{of_the_tag}; and {why}"),
+        }
     }
 
     /// Who made a signature that none of the keys fits.
@@ -217,6 +242,9 @@ fn no_release(repo: &Repo) -> String {
 /// `github.com/owner/name`, from an address in any shape.
 pub fn repo_name(text: &str) -> Result<String> {
     let text = text.trim();
+    if let Some(app) = apps::find(text) {
+        return Ok(app.name().into());
+    }
     let name = match (text.split_once("://"), text.split_once('@')) {
         (Some(("ssh", rest)), _) => {
             let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -362,8 +390,14 @@ impl Desk<'_> {
         Ok(have)
     }
 
-    fn files<'r>(&self, release: &'r Release) -> Result<Vec<&'r Asset>> {
-        let files = self.family.choose(&release.assets, self.machine);
+    fn files<'r>(&self, repo: &str, release: &'r Release) -> Result<Vec<&'r Asset>> {
+        ensure!(
+            self.family != Family::Deb || self.forge.app(repo).is_none(),
+            "on Debian and Ubuntu, apps from a website can't be checked yet: the maker's signature is in their RPM, and \
+             the .deb has none"
+        );
+        let family = if self.makes_its_own(repo) { Family::Rpm } else { self.family };
+        let files = family.choose(&release.assets, self.machine);
         if files.is_empty() {
             let mut kinds: Vec<&str> = [Family::Pacman, Family::Deb, Family::Rpm]
                 .into_iter()
@@ -378,6 +412,11 @@ impl Desk<'_> {
             bail!("{} has no {} for {}. It has {has}", release.tag_name, self.family.words(), self.machine);
         }
         Ok(files)
+    }
+
+    /// On Arch, an app from its maker's website is made into a package from their RPM.
+    pub fn makes_its_own(&self, repo: &str) -> bool {
+        self.family == Family::Pacman && self.forge.app(repo).is_some()
     }
 
     /// The list of checksums in a release, and who signed it.
@@ -461,10 +500,9 @@ impl Desk<'_> {
     fn tag<'c>(&self, case: &'c Case) -> Result<&'c TagCheck> {
         if case.tag.get().is_none() {
             let name = &case.release.tag_name;
-            let mut useless = false;
             let found = if case.wants_signature() {
                 let tag = self.forge.tag(&case.repo.full_name, name)?;
-                useless = matches!(tag, TagRef::Useless(_));
+                case.useless.set(matches!(tag, TagRef::Useless(_)));
                 match &tag {
                     TagRef::Annotated(t) if !t.signature.is_empty() => {
                         let signed = |c: &TagCheck| matches!(c, TagCheck::Signed { .. });
@@ -476,11 +514,7 @@ impl Desk<'_> {
                 TagCheck::Unsigned(String::new())
             };
             if let (TagCheck::Unsigned(why), Some(Followed { key: Some(key), .. })) = (&found, case.followed) {
-                let why = match case.why_not() {
-                    not if not.is_empty() => why.clone(),
-                    not if useless => not,
-                    not => format!("{why}, and {not}"),
-                };
+                let why = case.reason(why);
                 let before = match why.contains(key.as_str()) {
                     true => String::new(), // it says so already
                     false => format!(" The releases before were signed with {key}."),
@@ -539,12 +573,25 @@ impl Desk<'_> {
         let mut data = Vec::new();
         let signature = &Asset { size: signature.size.or(Some(SMALL)), ..signature.clone() };
         self.forge.download(&case.repo.full_name, signature, &mut data)?;
-        let file = std::fs::read(path)?;
-        let name = &signature.name;
-        let why = match self.with_keys(case, |keys| keys::who_signed_file(&file, &data, keys), Option::is_some)? {
+        self.signer(case, &signature.name, &std::fs::read(path)?, &data)
+    }
+
+    /// Who signed an RPM, from the signature inside.
+    fn signer_inside(&self, case: &Case, name: &str, path: &Path) -> Result<Option<Signer>> {
+        let Some(signed) = rpm::signed(path)? else { return Ok(None) };
+        for signature in &signed.signatures {
+            if let Some(by) = self.signer(case, &format!("the signature in {name}"), &signed.header, signature)? {
+                return Ok(Some(by));
+            }
+        }
+        Ok(None)
+    }
+
+    fn signer(&self, case: &Case, name: &str, file: &[u8], data: &[u8]) -> Result<Option<Signer>> {
+        let why = match self.with_keys(case, |keys| keys::who_signed_file(file, data, keys), Option::is_some)? {
             Ok(Some(signer)) if case.accepts(&signer) => return Ok(Some(signer)),
             Ok(Some(signer)) => case.by_another(name, &signer.fingerprint),
-            Ok(None) => case.unknown(name, &data),
+            Ok(None) => case.unknown(name, data),
             Err(e) => format!("{name} doesn't count: {e:#}"),
         };
         case.odd.borrow_mut().push(why);
@@ -556,21 +603,27 @@ impl Desk<'_> {
         let mut by = sums.and_then(|s| s.by.clone());
         let beside = case.release.assets.iter().filter(|a| signs(&a.name) == Some(asset.name.as_str()));
         let beside: Vec<_> = beside.filter(|_| by.is_none() && case.wants_signature()).collect();
-        if by.is_none() && beside.is_empty() {
+        // An RPM may have a signature inside
+        let inside = by.is_none() && case.wants_signature() && asset.name.ends_with(".rpm");
+        if by.is_none() && beside.is_empty() && !inside {
             if let Some(list) = case.sums.as_ref().filter(|s| s.by.is_some()) {
                 case.odd.borrow_mut().push(format!("{} is signed, but {} isn't in it", list.name, asset.name));
             }
             self.tag(case)?; // before anything is downloaded
         }
-        let (path, sha256) = self.fetch(case, asset, !beside.is_empty())?;
+        let (path, sha256) = self.fetch(case, asset, !beside.is_empty() || inside)?;
         for signature in beside {
             by = by.or(self.signer_of(case, signature, &path)?);
+        }
+        if inside && by.is_none() {
+            by = self.signer_inside(case, &asset.name, &path)?;
         }
         let (level, by) = match by {
             Some(by) => (Level::Signed, Some(by)),
             None => match self.tag(case)? {
                 TagCheck::Unsigned(why) => {
                     let compared = sums.is_some() || asset.sha256().is_some();
+                    let why = case.reason(why);
                     ensure!(compared, "{why}, and there is no checksum for {} to compare it with", asset.name);
                     (Level::Checksum, None)
                 }
@@ -590,6 +643,15 @@ impl Desk<'_> {
                 before.words()
             );
         }
+        let (path, sha256) = match self.forge.app(&case.repo.full_name).filter(|_| self.family == Family::Pacman) {
+            Some(app) => {
+                ensure!(level == Level::Signed, "{} isn't signed by its maker", asset.name);
+                let made = rpm::as_arch_package(&path, app)?;
+                let sha256 = sha256_of(&made)?;
+                (made, sha256)
+            }
+            None => (path, sha256),
+        };
         let meta = self.system.read(&path)?;
         Ok(Checked { meta, path, sha256, level, by })
     }
@@ -598,8 +660,9 @@ impl Desk<'_> {
     fn collect(&self, case: &Case, pick: impl FnOnce(&[String]) -> Result<Vec<String>>) -> Result<Vec<Checked>> {
         let (repo, release) = (&case.repo, &case.release);
         let mut known: Vec<(String, &Asset, Option<Checked>)> = Vec::new();
-        for asset in self.files(release)? {
-            match self.family.guess(&asset.name) {
+        for asset in self.files(&repo.full_name, release)? {
+            // the name of a file on a website may say anything
+            match self.family.guess(&asset.name).filter(|_| self.forge.app(&repo.full_name).is_none()) {
                 Some(name) => known.push((name.to_string(), asset, None)),
                 None => {
                     let done = self.check(case, asset)?;
@@ -634,9 +697,10 @@ impl Desk<'_> {
         let packages = ask.packages;
         let repo = self.forge.repo(name)?;
         let (release, passed_over) = self.release(&repo, None, ask.series)?;
-        self.files(&release)?; // before anything else is asked
+        self.files(&repo.full_name, &release)?; // before anything else is asked
         let mut case = Case::new(repo, release);
-        (case.signer, case.pinned, case.known) = (ask.signer, ask.key, ask.known);
+        let known_key = self.forge.app(&case.repo.full_name).map(|app| app.key.as_str());
+        (case.signer, case.pinned, case.known) = (ask.signer, ask.key.or(known_key), ask.known);
         case.sums = self.sums(&case)?;
         let repo = &case.repo;
         let own = repo.full_name.rsplit('/').next().unwrap_or_default().to_lowercase();
@@ -684,10 +748,7 @@ impl Desk<'_> {
                     )
                 }
             };
-            let why = case.why_not();
-            if !why.is_empty() {
-                unsigned = format!("{unsigned}; and {why}");
-            }
+            unsigned = case.reason(&unsigned);
         }
         Ok(Offer { repo: case.repo, tag: case.release.tag_name, signer, unsigned, passed_over, packages })
     }

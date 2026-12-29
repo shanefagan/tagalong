@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::apps::{self, App};
 use crate::follow::repo_name;
 use crate::github::{
     Asset, Building, Built, Commit, Find, Forge, GitHub, Owner, Release, Repo, SignIn, TagRef, Token, cause, decoded,
@@ -66,6 +67,8 @@ pub struct Forges {
     found: RefCell<HashMap<String, Option<String>>>,
     /// Those on other servers than GitHub that only answer to a token.
     private: RefCell<HashSet<String>>,
+    /// Apps from websites, for the tests. The others are in `apps`.
+    pub apps: Vec<App>,
 }
 
 #[derive(Deserialize)]
@@ -155,7 +158,7 @@ impl Forges {
         let kinds = known.into_iter().map(|(host, kind)| (host.to_string(), kind)).collect();
         let (key_server, keys) = (key_server.into(), RefCell::default());
         let (find, found, private) = (Box::new(|_: &str| None), RefCell::default(), RefCell::default());
-        Self { github, scheme, key_server, kinds: RefCell::new(kinds), keys, find, found, private }
+        Self { github, scheme, key_server, kinds: RefCell::new(kinds), keys, find, found, private, apps: Vec::new() }
     }
 
     /// From now on, questions about this repository are asked with its owner's token.
@@ -302,7 +305,30 @@ impl Forges {
     }
 }
 
+impl Forges {
+    /// The versions of an app on its maker's website, which are asked for once.
+    fn versions(&self, app: &App) -> Result<Vec<Release>> {
+        let list = self.once(app.versions.address.clone(), || self.text(&app.versions.address))?;
+        let list =
+            serde_json::from_str(&list).with_context(|| format!("{} can't be understood", app.versions.address))?;
+        app.releases(&list)
+    }
+
+    fn text(&self, address: &str) -> Result<String> {
+        self.github
+            .block_on(async {
+                let answer = self.github.client.get(address).send().await.and_then(reqwest::Response::error_for_status);
+                text(answer.map_err(cause)?).await
+            })
+            .with_context(|| format!("{address} can't be read"))
+    }
+}
+
 impl Forge for Forges {
+    fn app(&self, repo: &str) -> Option<&App> {
+        self.apps.iter().find(|app| app.name() == repo).or_else(|| apps::find(repo).filter(|app| app.name() == repo))
+    }
+
     fn name(&self, repo: &str) -> String {
         match split(repo).0 {
             GITHUB => "GitHub".into(),
@@ -311,6 +337,10 @@ impl Forge for Forges {
     }
 
     fn repo(&self, repo: &str) -> Result<Repo> {
+        if self.app(repo).is_some() {
+            let owner = Owner { login: repo.into() };
+            return Ok(Repo { full_name: repo.into(), owner, ..Repo::default() });
+        }
         let (host, path) = split(repo);
         let find = || match self.kind(host)? {
             Kind::GitHub => self.github.repo(path).map(Some),
@@ -351,6 +381,9 @@ impl Forge for Forges {
     }
 
     fn recent(&self, repo: &str, many: bool) -> Result<Vec<String>> {
+        if let Some(app) = self.app(repo) {
+            return Ok(self.versions(app)?.into_iter().map(|r| r.tag_name).collect());
+        }
         let (host, path) = split(repo);
         let page = if many { 50 } else { 20 }; // Forgejo doesn't give more
         let list: Vec<Release> = match self.kind(host)? {
@@ -369,6 +402,9 @@ impl Forge for Forges {
     }
 
     fn release(&self, repo: &str, tag: &str) -> Result<Option<Release>> {
+        if let Some(app) = self.app(repo) {
+            return Ok(self.versions(app)?.into_iter().find(|r| r.tag_name == tag));
+        }
         let (host, path) = split(repo);
         match self.kind(host)? {
             Kind::GitHub => self.github.release(path, tag),
@@ -382,6 +418,9 @@ impl Forge for Forges {
     }
 
     fn tag(&self, repo: &str, name: &str) -> Result<TagRef> {
+        if self.app(repo).is_some() {
+            return Ok(TagRef::Useless("a website"));
+        }
         match split(repo) {
             (GITHUB, path) => self.github.tag(path, name),
             (host, _) => Ok(TagRef::Useless(self.kind(host)?.words())),
@@ -396,6 +435,9 @@ impl Forge for Forges {
     }
 
     fn keys(&self, repo: &str, login: &str) -> Result<String> {
+        if let Some(app) = self.app(repo) {
+            return self.once(app.key_file.clone(), || self.text(&app.key_file));
+        }
         let (host, path) = split(repo);
         let login = login.strip_prefix(&format!("{host}/")).unwrap_or(login);
         self.once(format!("{host}/{login}"), || {

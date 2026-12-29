@@ -2,6 +2,16 @@
 
 What changed for people who use tagalong. The notes of each release are taken from here.
 
+## Not released yet
+
+Apps from their maker's website, beginning with Proton Mail.
+
+- `tagalong add https://proton.me/mail` follows Proton Mail, straight from Proton. The signature inside their RPM is
+  checked, and on Arch an Arch package is made from it. [How that works, and how to describe another
+  app](docs/apps.md).
+- An RPM that has the maintainer's signature inside counts as signed, from any repository. Until now the signature had to
+  be next to it or in a list.
+
 ## 0.7.1, 2026-12-29
 
 Release pages on which you find the packages again.

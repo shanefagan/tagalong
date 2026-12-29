@@ -254,7 +254,10 @@ fn tell(title: &str, text: &str) {
 }
 
 /// What is odd about a release that is offered to you.
-fn say_first(offer: &Offer) {
+fn say_first(offer: &Offer, desk: &Desk) {
+    if desk.makes_its_own(&offer.repo.full_name) {
+        println!("  · an Arch package of the files in the maker's RPM");
+    }
     if offer.repo.archived {
         println!("  ⚠ Its maintainer archived it: there won't be another release, and nobody mends this one");
     }
@@ -325,7 +328,7 @@ impl Session<'_> {
             return Ok(0);
         }
         println!("{} {}", offer.repo.full_name, offer.tag);
-        say_first(&offer);
+        say_first(&offer, &self.desk);
         for p in &offer.packages {
             println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
             let brings = Brings::of(&self.desk.system.contents(&p.path)?);
@@ -370,7 +373,7 @@ impl Session<'_> {
         let offer = self.desk.offer(&name, &ask_for)?;
         println!("{} {}", offer.repo.full_name, offer.tag);
         let offer = Offer { passed_over: offer.passed_over.filter(|_| new.series.is_none()), ..offer };
-        say_first(&offer);
+        say_first(&offer, &self.desk);
         for p in &offer.packages {
             println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
             show(&self.desk, p);

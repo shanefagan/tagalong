@@ -98,6 +98,8 @@ You sign a list of the checksums, or each package.
   - Each line is a SHA-256 and the name of a file, as `sha256sum` writes it. If there is anything else in it, the
     signature doesn't count.
   - The list and a signature next to it (`gpg --armor --detach-sign SHA256SUMS`) are as good, as two files.
+- *Each RPM:* the signature inside (`rpmsign --addsign`) counts too. Sign before you attest or list the checksums, since
+  it changes the file.
 - *Each package:* a detached signature next to it, with the same name and `.sig`, `.asc` or `.gpg` at the end.
   `gpg --detach-sign project_1.2.3-1_amd64.deb`. That is twice the files, and proves the same.
 
