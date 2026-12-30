@@ -32,7 +32,7 @@ and `~/.config/tagalong/repos.toml` stay as they are, and packages for it can go
 - [x] A maintainer who changes to a new key: accept it in one step if the old key signed the new one
 - [x] `tagalong sign`: a signature on each package and on the list of checksums, made on the maintainer's computer
 - [x] The first release of tagalong that has them (0.3.0)
-- [ ] The first release of Blocker that has them
+- [x] The first release of Blocker that has them (0.44.0)
 - [x] The same for bpfrag (0.20.0)
 - [ ] And for chimp, whose workflow is ready
 
