@@ -127,6 +127,10 @@ Somebody who takes over the maintainer's account can't give you an update with t
 The third one is weaker. They could put a file of their own under a newer signed tag that has no immutable release
 yet, or under one that they copied from another repository of the same maintainer.
 
+With none of the three can you be sure that there isn't something newer. Somebody with the account can delete a release,
+or put an old package, with its real signature, into one with a higher number. For the second, tagalong shows both
+numbers and asks.
+
 After that it is strict. It refuses a release that is signed with another key or not at all, that can be checked less
 well than the one before, or that is older than what you have, and a repository that only has the name of the one you
 followed. Root copies each file and compares it again before the package manager gets it.

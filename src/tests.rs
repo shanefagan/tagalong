@@ -23,6 +23,7 @@ use crate::secret::{Kept, Secrets, how, owner_name};
 use crate::store::{Followed, Store};
 
 mod apps;
+mod doubt;
 mod over;
 mod pin;
 mod release;
@@ -2221,6 +2222,10 @@ fn the_newest_version_and_not_the_last_release() {
         some("0.3-beta"),
         "there is nothing else"
     );
+    let early = ["v2.0-rc.1", "v1.1", "v1.0"]; // which the maintainer called the latest
+    assert_eq!(chosen("v2.0-rc.1", &early, "1.0-1", None).0, some("1.1"));
+    assert_eq!(chosen("v2.0-rc.1", &early, "1.1-1", None).0, None);
+    assert_eq!(chosen("v2.0-rc.1", &early, "2.0-rc.0-1", None).0, some("2.0-rc.1"));
     assert_eq!(chosen("app-v1.1", &["lib-v5.0", "app-v1.1", "2024.1", "nightly"], "1.0-1", None), (some("1.1"), 0));
     assert_eq!(chosen("v1.1", &["2019.4", "v1.1"], "1.0-1", None), (some("1.1"), 0), "versions were dates before");
 }

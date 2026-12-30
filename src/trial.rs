@@ -60,7 +60,11 @@ impl Desk<'_> {
         let mut found: Vec<Checked> = Vec::new();
         for archive in likely {
             self.open(f, newest, archive, &mut found)?;
-            if want.iter().all(|w| found.iter().any(|c| c.meta.name == *w)) {
+            let is_there = |name: &String| found.iter().any(|c| c.meta.name == *name);
+            // One of ours may need another one of ours, which may be in an archive of its own
+            let ours = |need: &&String| want.iter().any(|w| need.starts_with(w.as_str()));
+            let needs = found.iter().filter(|c| want.contains(&c.meta.name)).flat_map(|c| &c.meta.needs);
+            if want.iter().all(is_there) && needs.filter(ours).all(is_there) {
                 break;
             }
         }
@@ -103,6 +107,7 @@ impl Desk<'_> {
         ensure!(sha256 == said, "{} isn't what the workflow kept: its checksum is another one", archive.name);
         let broken = || format!("{} can't be unpacked", archive.name);
         let mut files = zip::ZipArchive::new(std::fs::File::open(&zip)?).with_context(broken)?;
+        let mut left = LARGEST; // for all of them
         for at in 0..files.len() {
             let file = files.by_index(at).with_context(broken)?;
             // it may be in a folder, whose name says nothing
@@ -114,10 +119,11 @@ impl Desk<'_> {
                 continue;
             }
             ensure!(is_file_name(&name), "{name:?} in {} is no name for a file", archive.name);
-            let size = std::io::copy(&mut file.take(LARGEST + 1), &mut std::fs::File::create(&path)?);
-            ensure!(size.with_context(broken)? <= LARGEST, "{name} is larger than it should be");
+            let size = std::io::copy(&mut file.take(left + 1), &mut std::fs::File::create(&path)?);
+            left = left.checked_sub(size.with_context(broken)?).with_context(|| format!("{name} is too large"))?;
             let (level, by) = (Level::Build, Some(newest.by.clone()));
-            found.push(Checked { meta: self.system.read(&path)?, sha256: sha256_of(&path)?, path, level, by });
+            let (meta, sha256) = (self.system.read(&path)?, sha256_of(&path)?);
+            found.push(Checked { meta, sha256, path, level, by, promised: None });
         }
         std::fs::remove_file(&zip)?;
         Ok(())

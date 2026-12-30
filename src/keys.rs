@@ -10,6 +10,7 @@ use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{PublicKey, RevocationCode, Signature, SignatureType};
 use pgp::types::{ExpirationDuration, KeyDetails, SignedUser, Tag, Timestamp, VerifyingKey};
 
+use crate::github::seconds;
 use crate::words::{day, plain};
 
 /// A key that signed something.
@@ -74,20 +75,28 @@ fn binds(signature: &Signature, primary: &PublicKey, part: &SignedPublicSubKey) 
     !signs || signature.embedded_signature().is_some_and(|s| s.verify_primary_key_binding(&part.key, primary).is_ok())
 }
 
+/// Whether what a key says about itself counts. Old keys do that with SHA-1, for which somebody else would need another
+/// text with the same hash as theirs; nobody can do that. What takes something back always counts.
+fn is_fair(signature: &Signature) -> bool {
+    let back = [SignatureType::KeyRevocation, SignatureType::SubkeyRevocation, SignatureType::CertRevocation];
+    signature.typ().is_some_and(|kind| back.contains(&kind))
+        || signature.hash_alg().is_some_and(|hash| is_good(hash) || hash == HashAlgorithm::Sha1)
+}
+
 /// Leaves out whatever the key itself didn't sign, such as the signatures of friends.
 fn own_parts(mut key: SignedPublicKey) -> SignedPublicKey {
     let primary = key.primary_key.clone();
-    let is = |s: &Signature, kind| s.typ() == Some(kind) && s.verify_key(&primary).is_ok();
+    let is = |s: &Signature, kind| s.typ() == Some(kind) && is_fair(s) && s.verify_key(&primary).is_ok();
     key.details.revocation_signatures.retain(|s| is(s, SignatureType::KeyRevocation));
     key.details.direct_signatures.retain(|s| is(s, SignatureType::Key));
     key.details.user_attributes.clear();
     for user in &mut key.details.users {
-        user.signatures.retain(|s| s.verify_certification(&primary, Tag::UserId, &user.id).is_ok());
+        user.signatures.retain(|s| is_fair(s) && s.verify_certification(&primary, Tag::UserId, &user.id).is_ok());
     }
     key.details.users.retain(|u| !u.signatures.is_empty());
     for part in &mut key.public_subkeys {
         let all = part.clone();
-        part.signatures.retain(|s| binds(s, &primary, &all));
+        part.signatures.retain(|s| is_fair(s) && binds(s, &primary, &all));
     }
     key.public_subkeys.retain(|p| !p.signatures.is_empty());
     key
@@ -176,6 +185,18 @@ pub fn renewed(armored: &str, id: &str, others: &[String]) -> Result<String> {
     Ok(key.to_armored_string(None.into())?)
 }
 
+/// Somebody else's copies of keys, with what is known about them already. Whoever has the maintainer's account could put
+/// a copy there from before the key was revoked.
+pub fn with_what_is_known(theirs: String, known: &[String]) -> Result<String> {
+    let keys = read(&theirs);
+    let has = |id: &str| known.iter().any(|k| is_in(k, id));
+    if !keys.iter().any(|k| has(&fingerprint(&k.primary_key))) {
+        return Ok(theirs);
+    }
+    let all = keys.iter().map(|k| renewed(&k.to_armored_string(None.into())?, &fingerprint(&k.primary_key), known));
+    Ok(all.collect::<Result<Vec<_>>>()?.concat())
+}
+
 pub fn revoked(armored: &str, id: &str) -> Option<Revoked> {
     Revoked::among(&find(armored, id)?.details.revocation_signatures, SignatureType::KeyRevocation)
 }
@@ -226,19 +247,27 @@ pub fn successors(old: &str, id: &str, keys: &str) -> Vec<(Signer, String)> {
     all_in(keys).into_iter().filter_map(says).collect()
 }
 
-/// When something made at `from` ends. The newest of its signatures says for how long it is good.
-fn end<'a>(from: Timestamp, signatures: impl Iterator<Item = &'a Signature>) -> Option<u64> {
-    let newest = signatures.max_by_key(|s| s.created())?;
-    match newest.key_expiration_time()? {
+fn after(from: Timestamp, lasts: ExpirationDuration) -> Option<u64> {
+    match lasts {
         ExpirationDuration::NoExpiration => None,
         ExpirationDuration::Expiring { duration } => Some(u64::from(from.as_secs()) + u64::from(duration.get())),
     }
 }
 
-/// When a whole key ends.
+/// When something made at `from` ends. The newest of its signatures says for how long it is good.
+fn end<'a>(from: Timestamp, signatures: impl Iterator<Item = &'a Signature>) -> Option<u64> {
+    after(from, signatures.max_by_key(|s| s.created())?.key_expiration_time()?)
+}
+
+/// When a whole key ends. Each of its names may say something about that, and for each the newest signature counts. As in
+/// gpg, one that says nothing, such as a name that was added later, doesn't take back what another one says.
 fn end_of(key: &SignedPublicKey) -> Option<u64> {
-    let own = key.details.users.iter().flat_map(|u| &u.signatures).filter(|s| s.is_certification());
-    end(key.primary_key.created_at(), own.chain(&key.details.direct_signatures))
+    let from = key.primary_key.created_at();
+    let names = key.details.users.iter().map(|u| u.signatures.iter().max_by_key(|s| s.created()));
+    let own = names.flatten().filter(|s| s.is_certification()); // and not a name that was taken back
+    let all = own.chain(key.details.direct_signatures.iter().max_by_key(|s| s.created()));
+    let ends = all.filter_map(|s| Some((s.created(), after(from, s.key_expiration_time()?)?)));
+    ends.max_by_key(|(at, _)| *at).map(|(_, end)| end)
 }
 
 /// Something with a signature on it.
@@ -303,6 +332,12 @@ fn is_good(hash: HashAlgorithm) -> bool {
 fn who_signed(signed: &impl Signed, keys: &str) -> Result<Option<Signer>> {
     for hash in signed.signatures().iter().filter_map(Signature::hash_alg) {
         ensure!(is_good(hash), "it is signed with {hash}, which others can forge by now");
+    }
+    for one in signed.signatures() {
+        let end = one.created().zip(one.signature_expiration_time()).and_then(|(at, lasts)| after(at, lasts));
+        if let Some(end) = end.filter(|end| *end <= seconds()) {
+            bail!("its signature was only meant to count until {}", day(end));
+        }
     }
     let made = signed.signatures().iter().filter_map(Signature::created).max().context("it has no date")?;
     let counts = |revoked: Option<Revoked>, end: Option<u64>, what: &str| {

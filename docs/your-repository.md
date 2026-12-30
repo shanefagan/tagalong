@@ -334,6 +334,7 @@ maintainers](https://github.com/shanefagan/blocker/blob/main/docs/policy.md#for-
 | the signed list has something other than checksums in it | Only lines from `sha256sum` may be in it |
 | … is older than the … you have | The version in the package is lower than what is installed |
 | … says it is version …, but its tag … isn't newer | The tag and the package don't have the same version |
+| Its release says …, but this package is … | The tag has a higher version than the package. Your followers are asked each time, so give both the same one |
 | none of the last … commits on … is signed with the key you trust | From `tagalong try`: see [between releases](#between-releases) |
 | GitHub ran nothing for … | From `tagalong try`: no workflow ran when that commit was pushed. It may be too new (`--wait`), or was pushed together with newer ones |
 | the workflows for … kept no files | From `tagalong try`: add `actions/upload-artifact`. GitHub deletes what it kept after 90 days, or sooner |

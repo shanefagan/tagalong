@@ -126,6 +126,17 @@ pub fn show(desk: &Desk, p: &Checked) -> bool {
     false
 }
 
+/// Says so if a release promises a newer version than its package is.
+fn says_more(p: &Checked) -> bool {
+    let Some(promised) = &p.promised else { return false };
+    println!(
+        "  ⚠ Its release says {promised}, but this package is {}. If that isn't usual for this project, somebody may be \
+         holding back a newer one: look at its page",
+        upstream(&p.meta.version)
+    );
+    true
+}
+
 pub fn show_all(all: &Brings) {
     let indent = "    ";
     for (root, words) in lines(&all.findings) {
@@ -378,19 +389,26 @@ impl Session<'_> {
         say_first(&offer, &self.desk);
         for p in &offer.packages {
             println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
+            says_more(p);
             show(&self.desk, p);
         }
         let account = new.signer.clone().unwrap_or_else(|| offer.repo.owner.login.clone());
-        let mut in_account = false;
+        let (mut in_account, mut kept) = (false, None);
         if let Some(by) = &offer.signer {
-            let fresh = self.desk.fresh(&offer.repo.full_name, &account, &by.fingerprint, &by.armored)?;
+            let known: Vec<String> = self.store.key(&by.fingerprint).into_iter().collect();
+            let known = keys::renewed(&by.armored, &by.fingerprint, &known)?;
+            let fresh = self.desk.fresh(&offer.repo.full_name, &account, &by.fingerprint, &known)?;
             fresh.say_what_is_missing();
             println!("  key {}\n      {}", spaced(&by.fingerprint), by.name);
             if let Some(r) = keys::revoked(&fresh.armored, &by.fingerprint) {
                 ensure!(!r.all, "its maintainer revoked this key on {}: {}", r.day(), r.why);
+                // The copy that it was checked with may not have said so
+                let again = self.desk.offer(&name, &Ask { known: std::slice::from_ref(&fresh.armored), ..ask_for })?;
+                ensure!(again.signer.is_some_and(|s| s.fingerprint == by.fingerprint), "{}", again.unsigned);
                 println!("  ⚠ Its maintainer revoked this key on {}, after this release: {}", r.day(), r.why);
             }
             in_account = fresh.in_account == Some(true);
+            kept = Some(fresh.armored);
         }
         if !self.trust(&offer, new, key.is_some())? {
             return Ok(1);
@@ -415,7 +433,7 @@ impl Session<'_> {
         }
         let before = self.store.get(&followed.repo).and_then(|f| f.series.clone()).filter(|_| series.is_none());
         let short = followed.short().to_string();
-        self.store.put(followed, offer.signer.as_ref().map(|s| s.armored.as_str()))?;
+        self.store.put(followed, kept.as_deref())?;
         println!("Following {}.", offer.repo.full_name);
         if let Some(before) = before {
             println!("It isn't pinned to {} any more.", before.trim_start_matches('='));
@@ -472,8 +490,16 @@ impl Session<'_> {
         } else if !known && !trusted.is_empty() {
             println!("  ⚠ For {} you trust another key.", trusted[0].0);
         }
-        if key_given || known || !same.is_empty() {
+        let before = self.store.get(&offer.repo.full_name).filter(|_| known).map(|f| f.proof);
+        let less = before.filter(|before| offer.level().is_less_than(*before));
+        if let Some(before) = less {
+            println!("  ⚠ Until now, its packages were {}. These are {}.", before.words(), offer.level().words());
+        }
+        if key_given || less.is_none() && (known || !same.is_empty()) {
             return Ok(true);
+        }
+        if less.is_some() {
+            return ask("Is that enough for this repository from now on?", "say so with --key");
         }
         println!(
             "  {} says this key is the maintainer's. Compare it with their website if you can.",
@@ -609,7 +635,7 @@ impl Session<'_> {
             let Some(id) = f.key.as_deref() else { continue };
             let key = out.entry(id).or_insert_with(|| {
                 let kept = self.store.key(id).ok()?;
-                let new = keys::revoked(&kept, id).is_none();
+                let new = keys::revoked(&kept, id).is_none_or(|before| !before.all);
                 // Who can't be asked today is asked tomorrow
                 let now = self.renew(&f.repo, &f.account(), id).map_or(kept, |fresh| fresh.armored);
                 let revoked = keys::revoked(&now, id).filter(|r| r.all)?;
@@ -832,6 +858,7 @@ impl Session<'_> {
         let mut more = false;
         for p in &new {
             println!("{} {}: {}", p.meta.name, p.meta.version, p.level.words());
+            more |= says_more(p);
             more |= show(&self.desk, p);
         }
         let Some(fresh) = fresh.filter(|_| !new.is_empty()) else {

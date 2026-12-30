@@ -29,6 +29,8 @@ pub struct Checked {
     pub level: Level,
     /// Whose key vouches for it.
     pub by: Option<Signer>,
+    /// The version that its release says it is, if that is newer than the package's own.
+    pub promised: Option<String>,
 }
 
 /// What you know about a repository beforehand.
@@ -345,6 +347,8 @@ impl Desk<'_> {
         // Somebody who has an unfinished version wants the next one, too
         let settled = !have.is_some_and(is_unfinished);
         let good = fits(&latest) && !(settled && is_unfinished(version));
+        // Some projects never call one finished, and what they have is meant for everybody
+        let never = !recent.iter().any(|tag| fits(tag) && !is_unfinished(tag_version(tag)));
         let mut better: Vec<String> = Vec::new();
         for tag in recent {
             let its = tag_version(&tag);
@@ -362,7 +366,8 @@ impl Desk<'_> {
                 return Ok(Some((tag, latest)));
             }
         }
-        Ok(fits(&latest).then(|| (latest.clone(), latest)))
+        let will_do = good || fits(&latest) && (never || have.is_none());
+        Ok(will_do.then(|| (latest.clone(), latest)))
     }
 
     /// The newest release, and what the server calls the latest if that is another one. The words of a release end up in
@@ -380,7 +385,8 @@ impl Desk<'_> {
         })?;
         let passed_over = Some(latest).filter(|latest| *latest != release.tag_name).map(|tag| plain(&tag));
         let tag = &release.tag_name;
-        ensure!(!tag.is_empty() && plain(tag) == *tag, "{} has a release with an odd tag: {tag:?}", repo.full_name);
+        let odd = tag.is_empty() || plain(tag) != *tag || tag.split('/').any(|part| [".", ".."].contains(&part));
+        ensure!(!odd, "{} has a release with an odd tag: {tag:?}", repo.full_name);
         for name in release.assets.iter().map(|a| &a.name) {
             ensure!(is_file_name(name), "{name:?} in {tag} is no name for a file");
         }
@@ -455,7 +461,9 @@ impl Desk<'_> {
                 Some(message) => self
                     .with_keys(case, |keys| keys::who_signed_text(message, keys), |(_, by)| by.is_some())?
                     .map(|(inside, by)| {
-                        text = inside.into_bytes();
+                        if by.as_ref().is_some_and(|by| case.accepts(by)) {
+                            text = inside.into_bytes();
+                        }
                         by
                     }),
                 None => self.with_keys(case, |keys| keys::who_signed_file(&text, &data, keys), Option::is_some)?,
@@ -484,7 +492,8 @@ impl Desk<'_> {
     fn keys<'c>(&self, case: &'c Case) -> Result<&'c str> {
         if case.keys.get().is_none() {
             let login = case.signer.unwrap_or(&case.repo.owner.login);
-            let _ = case.keys.set(self.forge.keys(&case.repo.full_name, login)?);
+            let theirs = self.forge.keys(&case.repo.full_name, login)?;
+            let _ = case.keys.set(keys::with_what_is_known(theirs, case.known)?);
         }
         Ok(case.keys.get().expect("just set"))
     }
@@ -662,7 +671,11 @@ impl Desk<'_> {
             None => (path, sha256),
         };
         let meta = self.system.read(&path)?;
-        Ok(Checked { meta, path, sha256, level, by })
+        // A key signed the file, and maybe nobody the tag: whoever has the account could put an old one there
+        let (own, tag) = (upstream(&meta.version), tag_version(&case.release.tag_name));
+        let alike = is_date(own) == is_date(tag) && tag.starts_with(|c: char| c.is_ascii_digit());
+        let behind = alike && !is_in_series(own, numbers(tag)) && self.system.newer(numbers(tag), numbers(own))?;
+        Ok(Checked { meta, path, sha256, level, by, promised: behind.then(|| plain(tag)) })
     }
 
     /// Checks the packages that `pick` names, and those from the same release that they need.

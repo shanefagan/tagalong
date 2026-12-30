@@ -3,6 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Among a file's permission bits: it stands for a device.
+pub const DEVICE: u32 = 0o20000;
+/// Some of root's rights, but nobody knows which.
+pub const UNNAMED: &str = "?";
+
 /// The parts of a package that matter here.
 #[derive(Debug, Default, Clone)]
 pub struct Contents {
@@ -217,6 +222,11 @@ fn finding(root: bool, key: impl Into<String>, words: impl Into<String>) -> Find
     Finding { root, key: key.into(), words: words.into() }
 }
 
+/// For a file without a text, such as a link to another one.
+fn unclear(path: &str, what: &str) -> Finding {
+    finding(true, format!("unclear {path}"), format!("{what} isn't clear (/{path})"))
+}
+
 fn service(name: &str, unit: &str) -> Finding {
     if !unit.lines().any(|l| l.trim_start().starts_with("Exec")) {
         // a link to another file, or one that starts nothing
@@ -404,7 +414,10 @@ impl Brings {
                 out.rights.insert(name.into(), given(unit));
             } else if let Some(id) = inside(path, BUS, ".service") {
                 let unit = &section(text(path), "D-BUS Service");
-                if value(unit, "SystemdService").is_none() && matches!(value(unit, "User"), None | Some("root")) {
+                if unit.is_empty() {
+                    out.findings.push(unclear(path, "which program others can start"));
+                } else if value(unit, "SystemdService").is_none() && matches!(value(unit, "User"), None | Some("root"))
+                {
                     out.findings.push(finding(
                         true,
                         format!("dbus {id}"),
@@ -412,21 +425,27 @@ impl Brings {
                     ));
                 }
             } else if inside(path, ACTIONS, ".policy").is_some() {
+                if text(path).trim().is_empty() {
+                    out.findings.push(unclear(path, "what may be done as root"));
+                }
                 for id in free_actions(text(path)) {
                     let words = format!("programs in your session may do {id} as root without a password");
                     out.findings.push(finding(true, format!("polkit {id}"), words));
                 }
             } else if inside(path, TMPFILES, ".conf").is_some() {
+                if text(path).trim().is_empty() {
+                    out.findings.push(unclear(path, "which files are made or changed when the system starts"));
+                }
                 for (place, words) in far_away(text(path)) {
                     out.findings.push(finding(true, format!("tmpfiles {place}"), words));
                 }
             } else if let Some(app) = path.strip_prefix(APPS) {
                 let entry = section(text(path), "Desktop Entry");
-                if app.ends_with(".desktop") && !is_on(value(&entry, "NoDisplay")) {
+                let shown = !["NoDisplay", "Hidden"].iter().any(|key| is_on(value(&entry, key)));
+                if let Some(id) = app.strip_suffix(".desktop").filter(|id| shown && !id.starts_with('-')) {
                     let name = entry.lines().find_map(|l| l.strip_prefix("Name="));
-                    let id = app.trim_end_matches(".desktop");
                     out.apps.push(name.unwrap_or(id).to_string());
-                    out.app_ids.push(id.to_string());
+                    out.app_ids.push(id.replace('/', "-")); // that is what the desktop calls one in a folder
                 }
             } else if let Some(found) = place(path) {
                 out.findings.push(found);
@@ -437,7 +456,13 @@ impl Brings {
                 let words = format!("/{path} runs as its owner (usually root), whoever starts it");
                 out.findings.push(finding(true, format!("setuid {path}"), words));
             }
-            if let Some(caps) = c.caps.get(path) {
+            if mode & DEVICE != 0 {
+                let words = format!("/{path} stands for a device, so whoever may open it reaches the hardware");
+                out.findings.push(finding(true, format!("device {path}"), words));
+            }
+            if c.caps.get(path).is_some_and(|caps| caps == UNNAMED) {
+                out.findings.push(finding(true, format!("caps {path}"), format!("/{path} has some of root's rights")));
+            } else if let Some(caps) = c.caps.get(path) {
                 let given =
                     caps.split(['=', '+']).next().unwrap_or_default().split([',', ' ']).filter(|x| !x.is_empty());
                 let words = format!(

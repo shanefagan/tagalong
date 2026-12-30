@@ -346,6 +346,14 @@ impl Forges {
     }
 }
 
+/// The path of a repository on GitHub. Another server's could be the same.
+fn only_github(repo: &str) -> Result<&str> {
+    match split(repo) {
+        (GITHUB, path) => Ok(path),
+        (host, _) => bail!("only what GitHub's workflows built can be tried so far, and this is on {host}"),
+    }
+}
+
 impl Forge for Forges {
     fn app(&self, repo: &str) -> Option<&App> {
         self.apps.iter().find(|app| app.name() == repo).or_else(|| apps::find(repo).filter(|app| app.name() == repo))
@@ -460,7 +468,7 @@ impl Forge for Forges {
             if host == GITHUB {
                 return self.github.keys(path, login);
             }
-            let answer = self.ask(host, &format!("/{login}.gpg"), None)?;
+            let answer = self.ask(host, &format!("/{}.gpg", encoded(login)), None)?;
             match answer.status().as_u16() {
                 200 => self.github.block_on(text(answer)),
                 other @ (429 | 500..) => bail!("the public keys of {login} can't be read: {host} answered {other}"),
@@ -511,17 +519,14 @@ impl Forge for Forges {
     }
 
     fn commits(&self, repo: &str, branch: &str) -> Result<Vec<Commit>> {
-        match split(repo) {
-            (GITHUB, path) => self.github.commits(path, branch),
-            (host, _) => bail!("only what GitHub's workflows built can be tried so far, and this is on {host}"),
-        }
+        self.github.commits(only_github(repo)?, branch)
     }
 
     fn built(&self, repo: &str, branch: &str, commit: &str) -> Result<Built> {
-        self.github.built(split(repo).1, branch, commit)
+        self.github.built(only_github(repo)?, branch, commit)
     }
 
     fn archive(&self, repo: &str, kept: &Asset, to: &mut dyn Write) -> Result<String> {
-        self.github.archive(split(repo).1, kept, to)
+        self.github.archive(only_github(repo)?, kept, to)
     }
 }

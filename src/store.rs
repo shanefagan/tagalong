@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::follow::repo_name;
 use crate::forges::{GITHUB, owner as owner_of, split};
+use crate::keys;
 use crate::proof::Level;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,10 +183,12 @@ impl Store {
         if better { self.save() } else { Ok(()) }
     }
 
+    /// Keeps a key, and what is known about it already: once it is revoked, no other copy of it changes that.
     pub fn keep_key(&self, id: &str, armored: &str) -> Result<()> {
         let keys = self.dir.join("keys");
         std::fs::create_dir_all(&keys)?;
-        write(&keys.join(format!("{id}.asc")), armored)
+        let known = self.key(id).ok().and_then(|known| keys::renewed(armored, id, &[known]).ok());
+        write(&keys.join(format!("{id}.asc")), known.as_deref().unwrap_or(armored))
     }
 
     /// The key itself, as you accepted it, with what its owner changed since.

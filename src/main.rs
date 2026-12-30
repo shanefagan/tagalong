@@ -265,7 +265,8 @@ fn complain(e: &anyhow::Error) {
 }
 
 fn ask(question: &str, otherwise: &str) -> Result<bool> {
-    ensure!(std::io::stdin().is_terminal(), "{question} There is nobody to ask here; {otherwise}");
+    let somebody = std::io::stdin().is_terminal() && !cfg!(test);
+    ensure!(somebody, "{question} There is nobody to ask here; {otherwise}");
     print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();

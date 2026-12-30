@@ -1,12 +1,14 @@
 //! The system's own package manager: which files are for it, what is in them, and handing them over.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::brings::{Contents, tidy, wants_text};
+use crate::brings::{Contents, DEVICE, UNNAMED, tidy, wants_text};
 use crate::follow::sha256_of;
 use crate::github::Asset;
 
@@ -25,9 +27,18 @@ pub struct Meta {
     pub needs: Vec<String>,
 }
 
+/// A program of the system. sudo may leave a user's own folders in the PATH, and root starts nothing from there.
+fn tool(name: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(name);
+    if is_root() {
+        command.env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin");
+    }
+    command
+}
+
 fn run<S: AsRef<OsStr>>(argv: &[S]) -> Result<Option<String>> {
     let program = argv[0].as_ref();
-    let out = Command::new(program)
+    let out = tool(program)
         .args(&argv[1..])
         .env("LC_ALL", "C")
         .output()
@@ -303,7 +314,10 @@ impl System for Family {
                 };
                 (list, DEB_SCRIPTS.iter().map(|p| part(p)).collect())
             }
-            Self::Rpm => (run(&["rpm", "-ql", name])?, run(&["rpm", "-q", "--scripts", name])?.unwrap_or_default()),
+            Self::Rpm => {
+                let ask = [&["rpm", "-q"][..], &RPM_SCRIPTS, &[name]].concat();
+                (run(&["rpm", "-ql", name])?, run(&ask)?.unwrap_or_default())
+            }
         };
         let mut out = Contents { script, ..Contents::default() };
         for file in files.with_context(|| format!("the files of {name} can't be listed"))?.lines() {
@@ -317,10 +331,27 @@ impl System for Family {
                 let text = if meta.is_symlink() { String::new() } else { read(file.to_string()) };
                 out.texts.insert(path.clone(), text);
             }
-            out.files.insert(path, std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777);
+            let device = if is_device(meta.mode()) { DEVICE } else { 0 };
+            out.files.insert(path, meta.mode() & 0o7777 | device);
         }
         Ok(out)
     }
+}
+
+/// The files in an Arch package that have some of root's rights of their own. bsdtar doesn't show them.
+fn with_rights(file: &Path) -> Result<BTreeSet<String>> {
+    let argv = ["--xattrs", "--xattrs-include=security.capability", "-tvvf"].map(OsStr::new);
+    let argv: Vec<&OsStr> = [OsStr::new("tar")].into_iter().chain(argv).chain([file.as_os_str()]).collect();
+    let out = run(&argv)?.with_context(|| format!("the files in {} can't be listed", file.display()))?;
+    let (mut last, mut found) = (None, BTreeSet::new());
+    for line in out.lines() {
+        match line.starts_with("  ") {
+            true if line.ends_with(" security.capability") => found.extend(last.take().map(unescape)),
+            true => {}
+            false => last = name_in(line).map(|name| name.trim_start_matches("./")),
+        }
+    }
+    Ok(found)
 }
 
 /// Runs `first | second` and returns what comes out.
@@ -337,6 +368,11 @@ fn pipe(first: &mut Command, second: &mut Command) -> Result<Option<String>> {
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
+/// Whether a mode is that of a file that stands for a device, for blocks or for characters.
+fn is_device(mode: u32) -> bool {
+    [0o060_000, 0o020_000].contains(&(mode & 0o170_000))
+}
+
 /// `-rwsr-xr-x` as bits.
 fn bits(text: &str) -> u32 {
     let letters: Vec<char> = text.chars().skip(1).take(9).collect();
@@ -351,6 +387,22 @@ fn bits(text: &str) -> u32 {
         }
     }
     mode
+}
+
+/// A name for bsdtar, which takes `[a]` for `a`.
+fn literally(name: &str) -> String {
+    name.chars().fold(String::new(), |out, c| if "*?[]\\".contains(c) { out + "\\" } else { out } + &c.to_string())
+}
+
+/// The name in a line of `tar -tv`, which has five words before it:
+/// `-rw-r--r-- root/root 506 2026-12-22 00:00 ./etc/default/x -> target`.
+fn name_in(line: &str) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..5 {
+        rest = rest.trim_start().split_once(' ')?.1;
+    }
+    let other = if line.starts_with('h') { " link to " } else { " -> " };
+    rest.trim_start().split(other).next()
 }
 
 /// mtree and tar write unusual characters in a name as `\040`.
@@ -380,24 +432,24 @@ impl Family {
                 let argv = ["bsdtar", "-cf", "-", "--format=mtree", "--options=!all,mode,type", &from];
                 let out = run(&argv)?.with_context(failed)?;
                 let word = |l: &str, key: &str| l.split(' ').find_map(|w| w.strip_prefix(key).map(str::to_string));
+                let with_rights = with_rights(file)?;
                 out.lines()
                     .filter(|l| l.starts_with("./") && !l.ends_with("type=dir"))
                     .filter_map(|l| {
-                        let mode = u32::from_str_radix(&word(l, "mode=")?, 8).ok()?;
-                        Some((unescape(l.split(' ').next()?), mode, String::new()))
+                        let device = l.ends_with("type=block") || l.ends_with("type=char");
+                        let mode = u32::from_str_radix(&word(l, "mode=")?, 8).ok()? | if device { DEVICE } else { 0 };
+                        let name = unescape(l.split(' ').next()?);
+                        let some = with_rights.contains(name.trim_start_matches("./"));
+                        Some((name, mode, if some { UNNAMED.into() } else { String::new() }))
                     })
                     .collect()
             }
             Self::Deb => {
                 let out = run(&["dpkg-deb".as_ref(), "-c".as_ref(), path])?.with_context(failed)?;
                 let line = |l: &str| {
-                    // -rw-r--r-- root/root 506 2026-12-22 00:00 ./etc/default/x -> target
-                    let mut rest = l;
-                    for _ in 0..5 {
-                        rest = rest.trim_start().split_once(' ')?.1;
-                    }
-                    let name = rest.trim_start().split(" -> ").next()?;
-                    (!l.starts_with('d')).then(|| (unescape(name), bits(l), String::new()))
+                    let name = name_in(l)?;
+                    let device = if l.starts_with(['b', 'c']) { DEVICE } else { 0 };
+                    (!l.starts_with('d')).then(|| (unescape(name), bits(l) | device, String::new()))
                 };
                 out.lines().filter_map(line).collect()
             }
@@ -411,7 +463,9 @@ impl Family {
                     let (caps, name) = rest.split_once(" //")?;
                     let mode = u32::from_str_radix(mode, 8).ok()?;
                     let caps = if caps == "(none)" { "" } else { caps };
-                    (mode & 0o170_000 != 0o040_000).then(|| (name.to_string(), mode & 0o7777, caps.to_string()))
+                    let device = if is_device(mode) { DEVICE } else { 0 };
+                    (mode & 0o170_000 != 0o040_000)
+                        .then(|| (name.to_string(), mode & 0o7777 | device, caps.to_string()))
                 };
                 out.lines().filter_map(line).collect()
             }
@@ -421,14 +475,13 @@ impl Family {
     /// The text of one file in a package.
     fn text(self, file: &Path, name: &str) -> Result<String> {
         let out = match self {
-            Self::Pacman => run(&["bsdtar".as_ref(), "-xOf".as_ref(), file.as_os_str(), name.as_ref()])?,
-            Self::Deb => pipe(
-                Command::new("dpkg-deb").arg("--fsys-tarfile").arg(file),
-                Command::new("tar").args(["-xO", "--", name]),
-            )?,
+            Self::Pacman => {
+                run(&["bsdtar".as_ref(), "-xOf".as_ref(), file.as_os_str(), "--".as_ref(), literally(name).as_ref()])?
+            }
+            Self::Deb => pipe(tool("dpkg-deb").arg("--fsys-tarfile").arg(file), tool("tar").args(["-xO", "--", name]))?,
             Self::Rpm => pipe(
-                Command::new("rpm2archive").arg("-n").stdin(std::fs::File::open(file)?),
-                Command::new("tar").args(["-xO", "--"]).arg(format!("./{name}")),
+                tool("rpm2archive").arg("-n").stdin(std::fs::File::open(file)?),
+                tool("tar").args(["-xO", "--"]).arg(format!("./{name}")),
             )?,
         };
         out.with_context(|| format!("{name} in {} can't be read", file.display()))
@@ -448,14 +501,16 @@ impl Family {
                 all
             }
             Self::Rpm => {
-                let argv: [&OsStr; 5] =
-                    ["rpm".as_ref(), "-qp".as_ref(), "--nosignature".as_ref(), "--scripts".as_ref(), file.as_os_str()];
+                let ask = [&["rpm", "-qp", "--nosignature"][..], &RPM_SCRIPTS].concat();
+                let argv: Vec<&OsStr> = ask.iter().map(OsStr::new).chain([file.as_os_str()]).collect();
                 run(&argv)?.context("its scripts can't be read")?
             }
         })
     }
 }
 
+/// Those that run when it comes or goes itself, and those that run when others do.
+const RPM_SCRIPTS: [&str; 3] = ["--scripts", "--triggers", "--filetriggers"];
 const DEB_SCRIPTS: [&str; 5] = ["preinst", "postinst", "prerm", "postrm", "config"];
 
 /// The version in a tag: `v0.40.1`, `release-1.2`, `box64-0.3`, `x/v2.0-rc.1`.
@@ -553,7 +608,7 @@ pub fn hand_over(files: &[(String, std::path::PathBuf)]) -> Result<bool> {
 }
 
 fn is_root() -> bool {
-    std::fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0)
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
 
 fn in_path(name: &str) -> bool {
@@ -564,6 +619,9 @@ fn in_path(name: &str) -> bool {
 pub fn install_checked(files: &[String]) -> Result<bool> {
     ensure!(is_root(), "this part of tagalong runs as root; use tagalong add or tagalong update");
     let family = Family::detect()?;
+    // One at a time, as with the package manager itself: it would take the other one's files away
+    let lock = std::fs::File::create("/run/tagalong.lock")?;
+    lock.lock()?;
     let place = Path::new("/var/cache/tagalong");
     let _ = std::fs::remove_dir_all(place);
     std::fs::create_dir_all(place)?;
@@ -588,7 +646,7 @@ pub fn install_checked(files: &[String]) -> Result<bool> {
         }
         let zypper = !Path::new("/usr/bin/dnf").exists() && Path::new("/usr/bin/zypper").exists();
         for argv in family.install(&these, zypper) {
-            let status = Command::new(&argv[0]).args(&argv[1..]).env_remove("TAGALONG").status()?;
+            let status = tool(&argv[0]).args(&argv[1..]).env_remove("TAGALONG").status()?;
             if !went_well(status.code(), argv[0] == "zypper") {
                 return Ok(false);
             }
@@ -607,7 +665,11 @@ pub fn went_well(code: Option<i32>, zypper: bool) -> bool {
 
 /// The copy is compared, and not what it was made from: that could change in between.
 pub fn copy_checked(from: &Path, to: &Path, sha256: &str) -> Result<()> {
-    std::io::copy(&mut std::fs::File::open(from)?, &mut std::fs::File::create_new(to)?)?;
+    // A pipe with nothing in it would keep root waiting
+    const DONT_WAIT: i32 = 0o4000;
+    let mut file = std::fs::File::options().read(true).custom_flags(DONT_WAIT).open(from)?;
+    ensure!(file.metadata()?.is_file(), "{} isn't a file any more", from.display());
+    std::io::copy(&mut file, &mut std::fs::File::create_new(to)?)?;
     ensure!(sha256_of(to)? == sha256, "{} changed after it was checked", from.display());
     Ok(())
 }

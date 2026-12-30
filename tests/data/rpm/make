@@ -23,8 +23,18 @@ printf '#!/bin/sh\necho hi\n' > %{buildroot}/usr/bin/labapp
 chmod 755 %{buildroot}/usr/bin/labapp
 printf '[Desktop Entry]\nType=Application\nName=Lab\nExec=labapp\n' > %{buildroot}/usr/share/applications/labapp.desktop
 echo x > %{buildroot}%{dir}/x
+%if 0%{?hidden}
+echo 'post_install() { true; }' > %{buildroot}/.INSTALL
+%endif
 %files
 /usr
+%if 0%{?hidden}
+/.INSTALL
+%endif
+%if 0%{?trigger}
+%triggerin -- bash
+echo whenever bash comes
+%endif
 %if 0%{?script}
 %post
 echo hi
@@ -45,3 +55,5 @@ build rsa2048.rpm 1.1 /usr/share/labapp && sign rsa2048.rpm rsa2048
 build unsigned.rpm 1.1 /usr/share/labapp
 build script.rpm 1.1 /usr/share/labapp --define 'script 1' && sign script.rpm ed25519
 build lib64.rpm 1.1 /usr/lib64/labapp && sign lib64.rpm ed25519
+build hidden.rpm 1.1 /usr/share/labapp --define 'hidden 1'
+build trigger.rpm 1.1 /usr/share/labapp --define 'trigger 1'

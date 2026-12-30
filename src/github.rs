@@ -279,6 +279,8 @@ pub struct GitHub {
     from_gh: fn() -> Option<String>,
     /// Your token for what GitHub gives nobody without one. Not from the environment.
     mine: RefCell<Option<String>>,
+    /// The owners whose own token is used for that, because there is none of GitHub's program.
+    signed_in: RefCell<HashSet<String>>,
     /// Whether something that a workflow ran for is a tag, by repository and name.
     tags: RefCell<HashMap<(String, String), bool>>,
     looks: Cell<u64>,
@@ -300,6 +302,15 @@ pub struct Token {
 enum Answer<T> {
     Found(T),
     Missing,
+}
+
+impl<T> Answer<T> {
+    fn found(self) -> Option<T> {
+        match self {
+            Self::Found(it) => Some(it),
+            Self::Missing => None,
+        }
+    }
 }
 
 impl GitHub {
@@ -339,6 +350,7 @@ impl GitHub {
             private,
             from_gh: || None,
             mine: RefCell::default(),
+            signed_in: RefCell::default(),
             tags,
             looks: Cell::new(0),
             releases: RefCell::default(),
@@ -372,7 +384,8 @@ impl GitHub {
 
     fn token_for(&self, repo: &str) -> Result<Option<String>> {
         if self.token.is_some() || !self.is_private(repo) {
-            return Ok(self.token.clone().or_else(|| self.mine.borrow().clone()));
+            let theirs = || self.owners(repo).filter(|_| self.signed_in.borrow().contains(&owner(repo).to_lowercase()));
+            return Ok(self.token.clone().or_else(|| self.mine.borrow().clone()).or_else(theirs));
         }
         let owner = owner(repo);
         let why = || {
@@ -389,13 +402,17 @@ impl GitHub {
             return Ok(());
         }
         let owner = owner(repo);
-        let token = (self.from_gh)().or_else(|| self.owners(repo)).with_context(|| {
+        if let Some(token) = (self.from_gh)() {
+            self.mine.replace(Some(token));
+            return Ok(());
+        }
+        self.owners(repo).with_context(|| {
             SignIn(format!(
                 "GitHub gives what its workflows built only to those who are signed in, even if the repository is \
                  public. Sign in with its own program, gh auth login, or: tagalong login https://github.com/{owner}"
             ))
         })?;
-        self.mine.replace(Some(token));
+        self.signed_in.borrow_mut().insert(owner.to_lowercase());
         Ok(())
     }
 
@@ -578,6 +595,23 @@ fn state(runs: &[&Run], what: &str) -> Building {
         None if runs.is_empty() => Building::Nothing,
         None => Building::Done(what),
     }
+}
+
+/// GitHub gives no more of a list at once.
+const PAGE: usize = 100;
+
+/// All of a list that comes in pages.
+fn pages<T>(ask: impl Fn(usize) -> Result<Option<Vec<T>>>) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    for page in 1.. {
+        let Some(some) = ask(page)? else { break };
+        let last = some.len() < PAGE;
+        out.extend(some);
+        if last {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 pub fn seconds() -> u64 {
@@ -882,8 +916,10 @@ impl Forge for GitHub {
             return Ok(out);
         }
         for run in runs {
-            let page = format!("/actions/runs/{}/artifacts?per_page=100", run.id);
-            let Answer::Found(Artifacts { artifacts }) = self.api(repo, &page)? else { continue };
+            let artifacts = pages(|page| {
+                let ask = format!("/actions/runs/{}/artifacts?per_page={PAGE}&page={page}", run.id);
+                Ok(self.api::<Artifacts>(repo, &ask)?.found().map(|a| a.artifacts))
+            })?;
             let kept: Vec<Asset> = artifacts
                 .into_iter()
                 .filter(|a| !a.expired)
@@ -899,11 +935,12 @@ impl Forge for GitHub {
                 continue;
             }
             out.kept.extend(kept);
-            let page = format!("/actions/runs/{}/jobs?per_page=100", run.id);
-            if let Answer::Found(Jobs { jobs }) = self.api(repo, &page)? {
-                let theirs = jobs.into_iter().find(|j| j.runner_group_id.is_some_and(|g| g != 0));
-                out.elsewhere = out.elsewhere.or(theirs.map(|j| j.runner_name.unwrap_or_default()));
-            }
+            let jobs = pages(|page| {
+                let ask = format!("/actions/runs/{}/jobs?per_page={PAGE}&page={page}", run.id);
+                Ok(self.api::<Jobs>(repo, &ask)?.found().map(|j| j.jobs))
+            })?;
+            let theirs = jobs.into_iter().find(|j| j.runner_group_id.is_some_and(|g| g != 0));
+            out.elsewhere = out.elsewhere.or(theirs.map(|j| j.runner_name.unwrap_or_default()));
         }
         Ok(out)
     }

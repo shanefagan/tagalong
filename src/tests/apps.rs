@@ -223,3 +223,19 @@ fn an_rpm_of_another_app() {
             .contains("it is the package labapp, and not proton-mail")
     );
 }
+
+#[test]
+fn an_rpm_that_runs_something() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, rpm(name)).unwrap();
+        (path.clone(), why(as_arch_package(&path, &labapp("https://lab.example.org"))))
+    };
+    assert!(made("hidden.rpm").1.contains("it has .INSTALL, which means something else in an Arch package"));
+    let (path, said) = made("trigger.rpm");
+    assert!(said.contains("it has a script for the maker's own distribution"), "{said}");
+    if std::process::Command::new("rpm").arg("--version").output().is_ok() {
+        assert!(Family::Rpm.contents(&path).unwrap().script.contains("echo whenever bash comes"));
+    }
+}

@@ -200,9 +200,16 @@ pub fn as_arch_package(file: &Path, app: &App) -> Result<PathBuf> {
         ensure!(made.status.success(), "{}", plain(&String::from_utf8_lossy(&made.stderr)));
         let list = Command::new("bsdtar").args(["-tf".as_ref(), out.as_os_str()]).output()?;
         let list = String::from_utf8_lossy(&list.stdout).into_owned();
+        // Files like .INSTALL say to pacman what to run as root
+        let mut files = list.lines();
+        ensure!(files.next() == Some(".PKGINFO"), "bsdtar didn't begin with .PKGINFO");
+        if let Some(path) = files.clone().find(|path| path.trim_start_matches("./").starts_with('.')) {
+            bail!("it has {}, which means something else in an Arch package", plain(path));
+        }
         // On Arch, these are links to others
-        let odd = ["usr/lib64/", "usr/sbin/", "bin/", "sbin/", "lib/", "lib64/"];
-        if let Some(path) = list.lines().find(|path| odd.iter().any(|dir| path.starts_with(dir))) {
+        let odd = ["usr/lib64", "usr/sbin", "bin", "sbin", "lib", "lib64"];
+        let is_in = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+        if let Some(path) = files.find(|path| odd.iter().any(|dir| is_in(path, dir))) {
             bail!("it has {}, which is in a folder that Arch doesn't have", plain(path));
         }
         Ok(out)

@@ -15,10 +15,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::ask;
-use crate::follow::{Sums, is_sums, repo_name, signs};
+use crate::follow::{Sums, is_sums, repo_name, sha256_of, signs};
 use crate::forges::{Forges, GITHUB, split};
 use crate::github::{Building, Forge, GitHub, NoTag, Repo, SignIn, from_gh};
 use crate::keys;
@@ -201,7 +200,7 @@ impl Bench<'_> {
             let entry = entry?;
             let file = entry.file_name().into_string().ok().context("a file with an odd name")?;
             if signs(&file).is_none() {
-                files.push((file, hex::encode(Sha256::digest(std::fs::read(entry.path())?))));
+                files.push((file, sha256_of(&entry.path())?));
             }
         }
         files.sort();

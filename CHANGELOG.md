@@ -4,6 +4,23 @@ What changed for people who use tagalong. The notes of each release are taken fr
 
 ## Not released yet
 
+After a review of the whole program. The first four matter if somebody gets into a maintainer's account.
+
+- A key that you saw being revoked could count again: `tagalong add` took an old copy of it from the maintainer's
+  account, and forgot what it knew. Whatever is known about a key stays now.
+- A release can say that it's 99.0 and have an old package in it, with its real signature. `add` and `update` say so, and
+  `update` asks before it installs that.
+- `tagalong add` for something you follow already says if its new release proves less than before, and asks.
+- You are told if a key was stolen after its owner had already replaced it. That was shown once for both.
+- What a package brings: triggers in an RPM, which run as root when *other* packages come, weren't shown. Nor were
+  files in an Arch package with some of root's rights, and files that stand for a device. A Debian package with
+  a service that is a second name of another file couldn't be read.
+- A signature or a key that has ended counts as in gpg, also if a name was added to the key later.
+- If the maintainer calls a release candidate the latest one, you aren't offered it unless you have one already.
+- Two `tagalong update` at the same time wait for each other. They took away each other's files.
+- Your token for one owner's private repositories was also used to ask GitHub about builds in other public ones. It
+  isn't any more.
+- An RPM with files that mean something else to pacman isn't made into an Arch package.
 - `check` and `update` say when nothing of a repository is installed any more, because you removed the package. Before,
   they passed it by in silence.
 - The notes of tagalong's own releases begin with how to install it the first time. They told you to do it with tagalong.

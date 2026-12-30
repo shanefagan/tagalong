@@ -270,9 +270,12 @@ fn github_says_what_was_built_from_a_commit() {
             "/repos/me/x/actions/runs/1/artifacts" => ok(artifacts.clone()),
             "/repos/me/x/actions/runs/2/artifacts" => ok(json!({"artifacts": []})),
             "/repos/me/x/actions/runs/1/jobs" => {
-                ok(json!({"jobs": [{"runner_name": "GitHub Actions 1", "runner_group_id": 0},
-                                   {"runner_name": null, "runner_group_id": null},
-                                   {"runner_name": "cellar", "runner_group_id": 1}]}))
+                let first = vec![json!({"runner_name": "GitHub Actions 1", "runner_group_id": 0}); 100];
+                let more = [
+                    json!({"runner_name": null, "runner_group_id": null}),
+                    json!({"runner_name": "cellar", "runner_group_id": 1}),
+                ];
+                ok(json!({"jobs": if path.ends_with("&page=1") { &first[..] } else { &more }}))
             }
             "/repos/me/x/actions/artifacts/7/zip" => (302, format!("location: {to}/f?once\r\n"), String::new()),
             _ => (404, String::new(), "{}".into()),
@@ -289,6 +292,12 @@ fn github_says_what_was_built_from_a_commit() {
 
     let github = github("me");
     assert_eq!(github.commits("me/x", "a&b").unwrap()[0].sha, "c0");
+    // This token is for what is theirs, and for nobody else's
+    api.heard();
+    assert!(github.commits("other/x", "main").unwrap_err().downcast_ref::<SignIn>().is_some());
+    assert!(github.repo("other/x").is_err());
+    let heard = api.heard();
+    assert!(!heard.is_empty() && heard.iter().all(|h| h.ends_with(" -")), "{heard:?}");
     assert!(why(github.commits("me/x", "gone")).contains("has no branch gone"));
     let built = github.built("me/x", "main", "c0").unwrap();
     assert_eq!(built.state, Building::Done("c0".into()));
