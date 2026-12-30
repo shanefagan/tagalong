@@ -2,7 +2,9 @@
 
 What changed for people who use tagalong. The notes of each release are taken from here.
 
-## Not released yet
+## 0.9.0, 2026-12-30
+
+Choose a version, go back to an older one, and stay with it.
 
 - `tagalong pin name 1.9.5` gets that version, also if it's older than what you have, and stays with it. `pin name 1.9`
   stays with all of 1.9, `pin name` with what you have now, and `unpin name` goes on with the newest.

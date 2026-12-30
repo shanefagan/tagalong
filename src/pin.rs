@@ -220,7 +220,7 @@ impl Session<'_> {
                 let revoked = with.key.as_deref().and_then(|id| keys::revoked(key, id));
                 revoked.map_or(e, |r| anyhow!(given_up(&with.repo, &r)))
             })?;
-        let mut more = false;
+        let (mut more, mut older) = (false, None);
         for p in &packages {
             println!("  {} {}: {}", p.meta.name, p.meta.version, p.level.words());
             if p.level.is_less_than(with.proof) {
@@ -240,8 +240,11 @@ impl Session<'_> {
             if let Some(have) = self.desk.system.installed(&p.meta.name)?
                 && self.desk.system.newer(&have, &p.meta.version)?
             {
-                println!("    · it's older than the {have} you have, so what was fixed since then comes back");
+                older = Some(have);
             }
+        }
+        if let Some(have) = older {
+            println!("  · older than the {have} you have, so what was fixed since then comes back");
         }
         self.agree(packages, more, dry_run)
     }
