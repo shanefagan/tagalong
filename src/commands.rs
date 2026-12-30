@@ -518,6 +518,21 @@ impl Session<'_> {
         Ok(found)
     }
 
+    /// What to say about packages that were removed since. Only the package manager knows that they were.
+    pub fn gone(&self, repos: &[Followed]) -> Result<Vec<String>> {
+        let mut words = Vec::new();
+        for f in repos {
+            if self.desk.have(f)?.is_none() {
+                let name = f.short();
+                words.push(format!(
+                    "{}: nothing of it is installed. If you are done with it: tagalong remove {name}",
+                    f.repo
+                ));
+            }
+        }
+        Ok(words)
+    }
+
     pub fn check(&mut self, notify: bool, json: bool) -> Result<u8> {
         let found = self.look_around()?;
         if notify {
@@ -536,6 +551,7 @@ impl Session<'_> {
             println!("{} {have} -> {}", word("repo"), word("newest"));
         }
         say_what_is_over(&found.over);
+        self.gone(&self.store.repos)?.iter().for_each(|words| println!("{words}"));
         if self.store.repos.is_empty() {
             println!("{NOTHING}");
         } else if found.status() == 0 {
@@ -635,7 +651,9 @@ impl Session<'_> {
                 }
             }
         }
+        let gone = self.gone(&quiet)?;
         say_what_is_over(&self.what_is_over(quiet));
+        gone.iter().for_each(|words| println!("{words}"));
         if all.is_empty() {
             if !failed {
                 println!("Everything you follow is up to date.");
@@ -939,9 +957,10 @@ impl Session<'_> {
     }
 
     pub fn remove(&mut self, repo: &str) -> Result<u8> {
-        let name = self.store.find(repo)?.repo.clone();
-        self.store.remove(&name)?;
-        println!("{name} isn't followed any more. Its packages are still installed.");
+        let f = self.store.find(repo)?.clone();
+        let stays = if self.desk.have(&f)?.is_some() { " Its packages are still installed." } else { "" };
+        self.store.remove(&f.repo)?;
+        println!("{} isn't followed any more.{stays}", f.repo);
         Ok(0)
     }
 }

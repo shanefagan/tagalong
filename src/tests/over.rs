@@ -97,3 +97,22 @@ fn you_are_told_once_and_it_is_asked_once_a_week() {
     check(&settled);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
 }
+
+#[test]
+fn a_package_that_you_removed() {
+    let forge = fake(CHIMP);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::at(dir.path().join("config")).unwrap();
+    store.put(followed(&forge, Level::Release), Some(KEYS)).unwrap();
+    let gone = |system: Arch| {
+        let store = Store::at(dir.path().join("config")).unwrap();
+        let session =
+            Session { desk: desk(&forge, &system, dir.path()), store, notes: Notes::at(dir.path().join("o")) };
+        session.gone(&session.store.repos).unwrap()
+    };
+    assert!(gone(arch([("chimp", "0.10.2-1")])).is_empty());
+    assert_eq!(
+        gone(arch([])),
+        ["github.com/shanefagan/chimp: nothing of it is installed. If you are done with it: tagalong remove chimp"]
+    );
+}

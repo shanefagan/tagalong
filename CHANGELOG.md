@@ -2,6 +2,11 @@
 
 What changed for people who use tagalong. The notes of each release are taken from here.
 
+## Not released yet
+
+- `check` and `update` say when nothing of a repository is installed any more, because you removed the package. Before,
+  they passed it by in silence.
+
 ## 0.9.0, 2026-12-30
 
 Choose a version, go back to an older one, and stay with it.
