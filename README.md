@@ -44,8 +44,17 @@ usual, and knows the package afterwards.
 
 ## Install
 
-Take the package for your system from the [newest release](https://github.com/shanefagan/tagalong/releases/latest) and
-install it with `pacman -U`, `apt install ./…` or `dnf install ./…`. Then let it follow itself:
+The first time, you install it yourself. Download the package for your system from the
+[newest release](https://github.com/shanefagan/tagalong/releases/latest), and in the folder it is in now:
+
+| | |
+|---|---|
+| Arch | `sudo pacman -U ./tagalong-*.pkg.tar.zst` |
+| Debian, Ubuntu | `sudo apt install ./tagalong_*.deb` |
+| Fedora | `sudo dnf install ./tagalong-*.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./tagalong-*.rpm` |
+
+Then let it follow itself:
 
 ```
 tagalong add https://github.com/shanefagan/tagalong --key 351BB1F42821DB17E8150A8F4E29164D00A85202

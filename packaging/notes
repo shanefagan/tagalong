@@ -9,19 +9,52 @@ import re
 import sys
 from pathlib import Path
 
-INSTALL = """
-## Install it, and keep it up to date
+PAGE = "https://github.com/shanefagan/tagalong"
+KEY = "351BB1F42821DB17E8150A8F4E29164D00A85202"
+SYSTEMS = [  # which, the file for a PC and for ARM, and what installs it
+    ("Arch", "tagalong-{v}-1-x86_64.pkg.tar.zst", "tagalong-{v}-1-aarch64.pkg.tar.zst", "sudo pacman -U"),
+    ("Debian, Ubuntu", "tagalong_{v}-1_amd64.deb", "tagalong_{v}-1_arm64.deb", "sudo apt install"),
+    ("Fedora", "tagalong-{v}-1.x86_64.rpm", "tagalong-{v}-1.aarch64.rpm", "sudo dnf install"),
+    (
+        "openSUSE",
+        "tagalong-{v}-1.x86_64.rpm",
+        "tagalong-{v}-1.aarch64.rpm",
+        "sudo zypper install --allow-unsigned-rpm",
+    ),
+]
 
-Install the package for your system once, with `pacman -U`, `apt install ./…`, `dnf install ./…` or `zypper install`. \
-Then let it follow itself, and whatever else you like:
+
+def install(v: str) -> str:
+    """How to get tagalong when you don't have it, which it can't do itself."""
+
+    def link(name: str, file: str) -> str:
+        return f"[{name}]({PAGE}/releases/download/v{v}/{file.format(v=v)})"
+
+    rows = [
+        f"| {system} | {link('PC', pc)} · {link('ARM', arm)} | `{command} ./{pc.format(v=v)}` |"
+        for system, pc, arm, command in SYSTEMS
+    ]
+    return f"""
+## Install it
+
+If you have tagalong already: `tagalong update`. The first time, you install it yourself:
+
+**1. Download** the package for your system, and install it from the folder it is in now.
+
+| System | Download | Install |
+|---|---|---|
+{chr(10).join(rows)}
+
+**2. Let tagalong follow itself.** From then on, `tagalong update` updates it too.
 
 ```
-tagalong add https://github.com/shanefagan/tagalong --key 351BB1F42821DB17E8150A8F4E29164D00A85202
+tagalong add {PAGE} --key {KEY}
 ```
 
-If you have it already: `tagalong update`. To check the first one yourself, `gpg --verify SHA256SUMS.asc` says who \
+To check the package before you install it, download `SHA256SUMS.asc` as well. `gpg --verify SHA256SUMS.asc` says who \
 signed the checksums, which has to be the key above, and `sha256sum -c --ignore-missing SHA256SUMS.asc` compares the \
 package with them."""
+
 
 version = sys.argv[1].removeprefix("v")
 changelog = (Path(__file__).parent.parent / "CHANGELOG.md").read_text()
@@ -33,4 +66,4 @@ if not found:
 text = re.sub(r"(?<!\n)\n(?!\n|- | *- )\s*", " ", found[1].strip())
 here = f"https://github.com/shanefagan/tagalong/blob/v{version}/"
 print(f"tagalong {version}\n\n" + re.sub(r"\]\((?!https?:|#)", f"]({here}", text))
-print(INSTALL)
+print(install(version))

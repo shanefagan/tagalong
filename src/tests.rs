@@ -1769,13 +1769,14 @@ fn the_notes_say_how_to_install_it() {
     let notes = all.notes("x 1.0\n\nNew.\n\n").unwrap();
     assert!(notes.starts_with("x 1.0\n\nNew.\n\n## Install it, and keep it up to date\n\n"));
     assert!(
-        notes.contains("On Arch, Debian, Ubuntu and Fedora:\n\n```\ntagalong add https://github.com/me/x --key 351B")
+        notes.contains("On Arch, Debian, Ubuntu and Fedora, once you [have it](")
+            && notes.contains("#install):\n\n```\ntagalong add https://github.com/me/x --key 351B")
     );
     assert_eq!(all.notes(&notes), None, "it is there already");
     let between = all.notes("New.\n\n<!-- tagalong -->\n## Which file?\n").unwrap();
     assert!(between.starts_with("New.\n\n## Install it") && between.ends_with(" with them.\n\n## Which file?\n"));
-    assert!(done(&["x.deb"]).notes("").unwrap().contains("On Debian and Ubuntu:"));
-    assert!(done(&["x.pkg.tar.xz"]).notes("").unwrap().contains("On Arch:"));
+    assert!(done(&["x.deb"]).notes("").unwrap().contains("On Debian and Ubuntu, once"));
+    assert!(done(&["x.pkg.tar.xz"]).notes("").unwrap().contains("On Arch, once"));
     assert_eq!(done(&["x.tar.gz"]).notes("New."), None);
 
     let Some(shop) = Workshop::new() else { return };

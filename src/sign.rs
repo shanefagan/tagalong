@@ -84,7 +84,8 @@ impl Done {
         let part = format!(
             "## Install it, and keep it up to date\n\n\
              [tagalong](https://github.com/shanefagan/tagalong) checks who made the package, hands it to your package \
-             manager, and tells you when there is a new version. On {on}:\n\n\
+             manager, and tells you when there is a new version. On {on}, once you \
+             [have it](https://github.com/shanefagan/tagalong#install):\n\n\
              ```\n{follow} --key {key}\n```\n\n\
              Without it: download the package and `{list}`. `gpg --verify {list}` says who signed the checksums, which \
              has to be the key above, and `sha256sum -c --ignore-missing {list}` compares the package with them."
